@@ -9,7 +9,7 @@ exclude = ["extras"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
-license = "MPL-2.0"
+license = "MPL-2.0 AND MIT"
 repository = "https://github.com/emuforge/gbemu"
 homepage = "https://emuforge.org/emulators/gbemu/"
 # Released as binaries from GitHub, not as crates.
