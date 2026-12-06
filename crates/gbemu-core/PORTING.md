@@ -267,13 +267,12 @@ The core reads no clock, random source, file or environment variable.
   `rtc_set_time`, as an input, through the public API that comes later.
 - **Random numbers.** `random_seed` and `random_enabled` are fields (they were
   statics). `init` sets `random_enabled = true`; the seed is the user's.
-- **Floating point.** `+ - * /`, `sqrt`, `round`, `ceil`, `floor` and `abs` are
-  exact in IEEE 754 and the same on every machine. `pow`, `sin` and `cos`
-  (display.c color correction and light temperature, apu.c `band_limited_init`
-  and the sample rate setters) come from the platform's math library in `std`
-  and can differ in the last bit between platforms. Use `f64::powf`, `sin` and
-  `cos` for now and mark each use with `// Platform libm: see PORTING.md.`; a
-  pure-Rust math crate is a decision for the owner. C's `round` is `f64::round`.
+- **Floating point.** Every function of floating point comes from the `libm`
+  crate (pure Rust), never from `std` (`f64::powf`, `sin`, `cos`, `sqrt`,
+  `round`...), whose results come from the platform's math library and can
+  differ in the last bit between machines. With `libm`, colour correction and
+  the sound's band-limited table are the same to the bit everywhere. C's `round`
+  is `libm::round`.
   `long` (camera.c) is `i64`.
 
 ## C to Rust
