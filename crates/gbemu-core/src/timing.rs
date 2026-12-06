@@ -126,6 +126,14 @@ impl Gb {
             || (self.cartridge_type.mbc_type == MbcType::Huc1 && self.huc1.ir_mode)
             || (self.cartridge_type.mbc_type == MbcType::Huc3 && self.huc3.mode == 0xE);
 
+        // Not sensing, with both counts at 0: the code below keeps them at 0 (each is
+        // lowered and clamped to 0), and `input` ends false, so only
+        // `effective_ir_input` is set. `ir_noise` changes nothing.
+        if !is_sensing && self.ir_warmup == 0 && self.ir_decay == 0 {
+            self.effective_ir_input = false;
+            return;
+        }
+
         let mut input =
             self.infrared_input || self.cart_ir || (self.io_registers[IO_RP as usize] & 1) != 0;
         if is_sensing {
@@ -212,6 +220,7 @@ impl Gb {
     }
 
     /// `GB_set_internal_div_counter`.
+    #[inline(always)]
     pub(crate) fn set_internal_div_counter(&mut self, value: u16) {
         /* TIMA increases when a specific high-bit becomes a low-bit. */
         let triggers = self.div_counter & !value;
@@ -533,7 +542,9 @@ impl Gb {
         self.joypad_run(cycles as u32);
         self.apu_run_if_needed();
         self.display_run(cycles as u32, false);
-        if !self.stopped {
+        // `dma_run` returns at once while no OAM DMA runs (`dma_current_dest` is 0xA1),
+        // so it is not called then.
+        if !self.stopped && self.dma_current_dest != 0xA1 {
             // TODO: Verify what happens in STOP mode
             self.dma_run();
         }

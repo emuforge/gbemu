@@ -1519,7 +1519,44 @@ impl Gb {
     /// - 114: `skip_slow_mode_3`
     /// - 115, 116: the condition and increment of "Lines 144 - 152"
     /// - 117: "Lines 153"
-    pub(crate) fn display_run(&mut self, mut cycles: u32, mut force: bool) {
+    ///
+    /// Most calls only add their cycles: the PPU is asleep for longer than they
+    /// last, and nothing at the start of `GB_display_run` applies. Those are done
+    /// here, in a small function that the callers inline, and the rest in
+    /// [`Gb::display_run_full`]. The checks are those of `display_run_full`, in the
+    /// same order: no WY check is scheduled (so the first `if` changes nothing), the
+    /// line does not end within the cycles, no delayed hblank interrupt is pending,
+    /// the console is not stopped, and the state machine's `GB_STATE_MACHINE` would
+    /// return.
+    #[inline(always)]
+    pub(crate) fn display_run(&mut self, cycles: u32, force: bool) {
+        if self.wy_check_scheduled
+            || ((self.io_registers[IO_LCDC as usize] & LCDC_ENABLE) != 0
+                && ((self.cycles_for_line as u32 * 2)
+                    .wrapping_add(cycles)
+                    .wrapping_add(self.display_cycles as u32) as i32)
+                    > (LINE_LENGTH * 2) as i32)
+            || self.delayed_glitch_hblank_interrupt
+            || self.stopped
+            || self.display_cycles.wrapping_add(cycles as i32) > 0
+        {
+            self.display_run_full(cycles, force);
+            return;
+        }
+        self.cycles_since_vblank_callback =
+            self.cycles_since_vblank_callback.wrapping_add(cycles / 2);
+        self.frame_parity_ticks = self.frame_parity_ticks.wrapping_add(cycles);
+        self.wy_check_modulo = self.wy_check_modulo.wrapping_add(cycles as u8);
+        if cycles < self.frame_repeat_countdown {
+            self.frame_repeat_countdown -= cycles;
+        } else {
+            self.frame_repeat_countdown = 0;
+        }
+        self.display_cycles = self.display_cycles.wrapping_add(cycles as i32);
+    }
+
+    /// `GB_display_run`, all of it: see [`Gb::display_run`].
+    fn display_run_full(&mut self, mut cycles: u32, mut force: bool) {
         if self.wy_triggered {
             self.wy_check_scheduled = false;
         } else if self.wy_check_scheduled {
@@ -3011,5 +3048,53 @@ mod tests {
         assert_eq!(height, 8);
         assert_eq!((dest[0].oam_addr, dest[0].flags), (0xFE00, 0x20));
         assert_eq!((dest[1].oam_addr, dest[1].y), (0xFE04, 20));
+    }
+
+    /// Runs the boot program of `model` without a cartridge for `steps`
+    /// instructions, and every 61st instruction runs the PPU on two copies of the
+    /// console, one through `display_run` and one through `display_run_full`, for
+    /// several cycle counts, with and without `force`. Both copies must then save
+    /// the same state and show the same picture. Returns how many of the checks
+    /// started where the PPU sleeps through the cycles, the case that
+    /// `display_run` shortens.
+    fn display_run_matches_display_run_full(model: Model, boot: &[u8], steps: u32) -> u32 {
+        let mut gb = Gb::init(model);
+        gb.load_boot_rom_from_buffer(boot);
+        gb.reset();
+        let mut sleeping = 0;
+        for step in 0..steps {
+            if step % 61 == 0 {
+                for (cycles, force) in [(0, true), (4, false), (8, false), (24, false)] {
+                    if gb.display_cycles.wrapping_add(cycles as i32) <= 0 {
+                        sleeping += 1;
+                    }
+                    let mut short = gb.clone();
+                    let mut full = gb.clone();
+                    short.display_run(cycles, force);
+                    full.display_run_full(cycles, force);
+                    let (mut a, mut b) = (String::new(), String::new());
+                    short.write_saved_fields(&mut a);
+                    full.write_saved_fields(&mut b);
+                    assert!(a == b, "step {step}, {cycles} cycles: the saved state differs");
+                    assert!(short.screen == full.screen, "step {step}: the picture differs");
+                }
+            }
+            gb.cpu_run();
+        }
+        sleeping
+    }
+
+    #[test]
+    fn display_run_leaves_what_display_run_full_leaves_on_a_dmg() {
+        let sleeping =
+            display_run_matches_display_run_full(Model::DmgB, &crate::boot::DMG, 300_000);
+        assert!(sleeping > 1000, "only {sleeping} checks while the PPU sleeps");
+    }
+
+    #[test]
+    fn display_run_leaves_what_display_run_full_leaves_on_a_cgb() {
+        let sleeping =
+            display_run_matches_display_run_full(Model::CgbE, &crate::boot::CGB, 300_000);
+        assert!(sleeping > 1000, "only {sleeping} checks while the PPU sleeps");
     }
 }
