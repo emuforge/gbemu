@@ -392,6 +392,13 @@ impl GameBoy {
     }
 }
 
+/// FNV-1a, for the hashes that tools compare.
+const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn fnv(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,11 +449,4 @@ mod tests {
         assert_eq!(colors[0], Color { r: 1, g: 2, b: 3 });
         assert_eq!(colors[4], Color { r: 13, g: 14, b: 15 });
     }
-}
-
-/// FNV-1a, for the hashes that tools compare.
-const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
-
-fn fnv(hash: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(hash, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
 }
