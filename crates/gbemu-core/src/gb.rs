@@ -31,9 +31,15 @@
 use core::fmt;
 
 use crate::apu::{Apu, ApuOutput};
-use crate::display::{ColorCorrectionMode, Fifo, Palette, VblankType};
+use crate::display::{
+    ColorCorrectionMode, Fifo, LINES, OBJECT_PRIORITY_INDEX, OBJECT_PRIORITY_X, Palette,
+    VblankType, WIDTH,
+};
 use crate::joypad::{FauxAnalog, KEY_MAX};
-use crate::mbc::{Cartridge, Huc1, Huc3, Mbc1, Mbc1Wiring, Mbc2, Mbc3, Mbc5, Mbc7, Mmm01, Tpp1};
+use crate::mbc::{
+    CART_DEFS, Cartridge, Huc1, Huc3, Mbc1, Mbc1Wiring, Mbc2, Mbc3, Mbc5, Mbc7, MbcType, Mmm01,
+    Tpp1,
+};
 use crate::model::Model;
 use crate::rumble::RumbleMode;
 
@@ -874,6 +880,95 @@ impl Gb {
     }
 }
 
+// Battery saves (gb.c). SameBoy copies packed structs to and from the save; their
+// bytes are laid out here as SameBoy lays them out on the little-endian, 64-bit
+// machines whose saves it reads and writes.
+
+/// `EIO`, which `GB_save_battery_to_buffer` returns when the buffer is too small.
+const EIO: i32 = 5;
+
+/// `sizeof(tpp1_rtc_save_t)` (packed).
+const TPP1_RTC_SAVE_SIZE: usize = 20;
+
+/// `sizeof(GB_huc3_rtc_time_t)` (packed): `last_rtc_second` (8 bytes), `minutes`,
+/// `days`, `alarm_minutes`, `alarm_days` (2 bytes each), `alarm_enabled` (1),
+/// all little-endian.
+const HUC3_RTC_SAVE_SIZE: usize = 17;
+
+/// `sizeof(rtc_save.sameboy_legacy)` (packed): the 5 bytes of `GB_rtc_time_t`, then
+/// a `time_t`, 8 bytes in the host's order, read as little-endian.
+const RTC_SAVE_SAMEBOY_LEGACY_SIZE: usize = 13;
+
+/// `sizeof(vba_rtc_time_t)`: `seconds`, `minutes`, `hours`, `days` and `high`, each
+/// followed by 3 bytes of padding.
+const VBA_RTC_TIME_SIZE: usize = 20;
+
+/// `sizeof(rtc_save.vba32)`: two `vba_rtc_time_t`, then a little-endian `uint32_t`.
+const RTC_SAVE_VBA32_SIZE: usize = 2 * VBA_RTC_TIME_SIZE + 4;
+
+/// `sizeof(rtc_save.vba64)`: two `vba_rtc_time_t`, then a little-endian `uint64_t`.
+const RTC_SAVE_VBA64_SIZE: usize = 2 * VBA_RTC_TIME_SIZE + 8;
+
+/// `sizeof(rtc_save_t)`, the largest member of the union.
+const RTC_SAVE_SIZE: usize = RTC_SAVE_VBA64_SIZE;
+
+impl Tpp1RtcSave {
+    /// The bytes of the packed struct, as SameBoy writes them to a save.
+    fn to_bytes(self) -> [u8; TPP1_RTC_SAVE_SIZE] {
+        let mut bytes = [0; TPP1_RTC_SAVE_SIZE];
+        bytes[0..4].copy_from_slice(&self.magic.to_be_bytes());
+        bytes[4..6].copy_from_slice(&self.version.to_be_bytes());
+        bytes[6] = self.mr4;
+        bytes[7] = self.reserved;
+        bytes[8..16].copy_from_slice(&self.last_rtc_second.to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.rtc_data);
+        bytes
+    }
+
+    /// The packed struct from the bytes of a save.
+    fn from_bytes(bytes: &[u8; TPP1_RTC_SAVE_SIZE]) -> Tpp1RtcSave {
+        Tpp1RtcSave {
+            magic: u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            version: u16::from_be_bytes([bytes[4], bytes[5]]),
+            mr4: bytes[6],
+            reserved: bytes[7],
+            last_rtc_second: u64::from_le_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]),
+            rtc_data: [bytes[16], bytes[17], bytes[18], bytes[19]],
+        }
+    }
+}
+
+/// Writes a `vba_rtc_time_t` (its padding stays as it is: zero).
+fn write_vba_rtc_time(out: &mut [u8], time: &RtcTime) {
+    for (i, byte) in time.data.iter().enumerate() {
+        out[i * 4] = *byte;
+    }
+}
+
+/// Reads a `vba_rtc_time_t`.
+fn read_vba_rtc_time(bytes: &[u8], time: &mut RtcTime) {
+    for (i, byte) in time.data.iter_mut().enumerate() {
+        *byte = bytes[i * 4];
+    }
+}
+
+fn le16(bytes: &[u8]) -> u16 {
+    u16::from_le_bytes([bytes[0], bytes[1]])
+}
+
+fn le32(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+fn le64(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ])
+}
+
 // gb.c
 impl Gb {
     /// `GB_init`: a console of this model, turned on and reset. SameBoy fills a
@@ -881,7 +976,35 @@ impl Gb {
     /// Besides SameBoy's settings it allocates `screen` and sets
     /// `random_enabled = true` and `last_rtc_second = RTC_EPOCH`.
     pub(crate) fn init(model: Model) -> Gb {
-        todo!("port gb.c: GB_init")
+        let mut gb = Gb::zeroed();
+        gb.model = model;
+        if gb.is_cgb() {
+            gb.ram_size = 0x1000 * 8;
+            gb.vram_size = 0x2000 * 2;
+        } else {
+            gb.ram_size = 0x2000;
+            gb.vram_size = 0x2000;
+        }
+        gb.ram = vec![0; gb.ram_size as usize];
+        gb.vram = vec![0; gb.vram_size as usize];
+
+        // Left out: the debugger's input callbacks.
+        gb.cartridge_type = CART_DEFS[0]; // Default cartridge type
+        gb.clock_multiplier = 1.0;
+        gb.apu_output.max_cycles_per_sample = 0x400;
+
+        // Left out: the Super Game Boy without an SFC (GB_MODEL_NO_SFC_BIT).
+
+        gb.data_bus_decay = 12;
+
+        // What SameBoy's user would allocate or set up, and its statics.
+        gb.screen = vec![0; (WIDTH * LINES) as usize];
+        gb.random_enabled = true;
+        gb.last_rtc_second = RTC_EPOCH;
+
+        gb.reset();
+        // Left out: load_default_border.
+        gb
     }
 
     /// `GB_get_model`.
@@ -889,56 +1012,297 @@ impl Gb {
         self.model
     }
 
+    /// `GB_load_boot_rom_from_buffer`: at most `0x900` bytes, the rest 0xFF.
     pub(crate) fn load_boot_rom_from_buffer(&mut self, buffer: &[u8]) {
-        todo!("port gb.c: GB_load_boot_rom_from_buffer")
+        let size = buffer.len().min(self.boot_rom.len());
+        self.boot_rom.fill(0xFF);
+        self.boot_rom[..size].copy_from_slice(&buffer[..size]);
     }
 
+    /// `GB_load_rom_from_buffer`. The caller keeps `buffer.len()` small enough
+    /// that the rounded size fits SameBoy's `uint32_t rom_size`.
     pub(crate) fn load_rom_from_buffer(&mut self, buffer: &[u8]) {
-        todo!("port gb.c: GB_load_rom_from_buffer")
+        let size = buffer.len();
+        self.rom_size = rounded_rom_size(size) as u32;
+        self.rom = vec![0xFF; self.rom_size as usize];
+        self.rom[..size].copy_from_slice(buffer);
+        self.configure_cart();
+        // Left out: the Super Game Boy border (tried_loading_sgb_border,
+        // has_sgb_border, load_default_border).
     }
 
+    /// `fill_tpp1_save_data`. `last_rtc_second` is the console's own clock where
+    /// SameBoy writes `time(NULL)` (PORTING.md, "Time").
     fn fill_tpp1_save_data(&self, data: &mut Tpp1RtcSave) {
-        todo!("port gb.c: fill_tpp1_save_data")
+        data.magic = u32::from_be_bytes(*b"TPP1");
+        data.version = 0x100;
+        data.mr4 = self.tpp1_mr4;
+        data.reserved = 0;
+        data.last_rtc_second = self.last_rtc_second;
+        for i in (0..4).rev() {
+            data.rtc_data[i] = self.rtc_real.data[i ^ 3];
+        }
     }
 
-    pub(crate) fn save_battery_size(&mut self) -> i32 {
-        todo!("port gb.c: GB_save_battery_size")
+    /// `GB_save_battery_size`.
+    pub(crate) fn save_battery_size(&self) -> i32 {
+        if !self.cartridge_type.has_battery {
+            return 0; // Nothing to save.
+        }
+        if self.cartridge_type.mbc_type == MbcType::Tpp1 && self.rom[0x153] & 8 == 0 {
+            return 0; // Nothing to save.
+        }
+
+        if self.mbc_ram_size == 0 && !self.cartridge_type.has_rtc {
+            return 0; /* Claims to have battery, but has no RAM or RTC */
+        }
+
+        if self.cartridge_type.mbc_type == MbcType::Huc3 {
+            return (self.mbc_ram_size as usize + HUC3_RTC_SAVE_SIZE) as i32;
+        }
+
+        if self.cartridge_type.mbc_type == MbcType::Tpp1 {
+            return (self.mbc_ram_size as usize + TPP1_RTC_SAVE_SIZE) as i32;
+        }
+
+        (self.mbc_ram_size as usize
+            + if self.cartridge_type.has_rtc { RTC_SAVE_VBA64_SIZE } else { 0 }) as i32
     }
 
-    pub(crate) fn save_battery_to_buffer(&mut self, buffer: &mut [u8]) -> i32 {
-        todo!("port gb.c: GB_save_battery_to_buffer")
+    /// `GB_save_battery_to_buffer`: 0, or `EIO` if the buffer is smaller than
+    /// `save_battery_size`. The RTC's second is the console's own clock where
+    /// SameBoy writes `time(NULL)` (PORTING.md, "Time").
+    pub(crate) fn save_battery_to_buffer(&self, buffer: &mut [u8]) -> i32 {
+        if !self.cartridge_type.has_battery {
+            return 0; // Nothing to save.
+        }
+        if self.cartridge_type.mbc_type == MbcType::Tpp1 && self.rom[0x153] & 8 == 0 {
+            return 0; // Nothing to save.
+        }
+        if self.mbc_ram_size == 0 && !self.cartridge_type.has_rtc {
+            return 0; /* Claims to have battery, but has no RAM or RTC */
+        }
+
+        if buffer.len() < self.save_battery_size() as usize {
+            return EIO;
+        }
+
+        let mbc_ram_size = self.mbc_ram_size as usize;
+        buffer[..mbc_ram_size].copy_from_slice(&self.mbc_ram[..mbc_ram_size]);
+        let buffer = &mut buffer[mbc_ram_size..];
+
+        if self.cartridge_type.mbc_type == MbcType::Tpp1 {
+            let mut rtc_save = Tpp1RtcSave::default();
+            self.fill_tpp1_save_data(&mut rtc_save);
+            buffer[..TPP1_RTC_SAVE_SIZE].copy_from_slice(&rtc_save.to_bytes());
+        } else if self.cartridge_type.mbc_type == MbcType::Huc3 {
+            let mut rtc_save = [0u8; HUC3_RTC_SAVE_SIZE];
+            rtc_save[0..8].copy_from_slice(&self.last_rtc_second.to_le_bytes());
+            rtc_save[8..10].copy_from_slice(&self.huc3.minutes.to_le_bytes());
+            rtc_save[10..12].copy_from_slice(&self.huc3.days.to_le_bytes());
+            rtc_save[12..14].copy_from_slice(&self.huc3.alarm_minutes.to_le_bytes());
+            rtc_save[14..16].copy_from_slice(&self.huc3.alarm_days.to_le_bytes());
+            rtc_save[16] = self.huc3.alarm_enabled as u8;
+            buffer[..HUC3_RTC_SAVE_SIZE].copy_from_slice(&rtc_save);
+        } else if self.cartridge_type.has_rtc {
+            let mut rtc_save = [0u8; RTC_SAVE_VBA64_SIZE];
+            write_vba_rtc_time(&mut rtc_save[0..VBA_RTC_TIME_SIZE], &self.rtc_real);
+            write_vba_rtc_time(
+                &mut rtc_save[VBA_RTC_TIME_SIZE..2 * VBA_RTC_TIME_SIZE],
+                &self.rtc_latched,
+            );
+            rtc_save[2 * VBA_RTC_TIME_SIZE..].copy_from_slice(&self.last_rtc_second.to_le_bytes());
+            buffer[..RTC_SAVE_VBA64_SIZE].copy_from_slice(&rtc_save);
+        }
+
+        0
     }
 
+    /// `load_tpp1_save_data`.
     fn load_tpp1_save_data(&mut self, data: &Tpp1RtcSave) {
-        todo!("port gb.c: load_tpp1_save_data")
+        self.tpp1_mr4 = data.mr4;
+        self.last_rtc_second = data.last_rtc_second;
+        for i in (0..4).rev() {
+            self.rtc_real.data[i ^ 3] = data.rtc_data[i];
+        }
     }
 
+    /// `GB_load_battery_from_buffer`. Loading will silently stop if the format is
+    /// incomplete. The core has no clock: `last_rtc_second > time(NULL)` is false,
+    /// the RTC does not catch up with the time the console was off, and a reset
+    /// RTC starts at `RTC_EPOCH` (PORTING.md, "Time").
     pub(crate) fn load_battery_from_buffer(&mut self, buffer: &[u8]) {
-        todo!("port gb.c: GB_load_battery_from_buffer")
+        let size = buffer.len();
+        let mbc_ram_size = self.mbc_ram_size as usize;
+        let copied = mbc_ram_size.min(size);
+        self.mbc_ram[..copied].copy_from_slice(&buffer[..copied]);
+
+        'reset_rtc: {
+            if size <= mbc_ram_size {
+                break 'reset_rtc;
+            }
+            let rest = &buffer[mbc_ram_size..];
+
+            if self.cartridge_type.mbc_type == MbcType::Tpp1 {
+                let Some(bytes) = rest.first_chunk::<TPP1_RTC_SAVE_SIZE>() else {
+                    break 'reset_rtc;
+                };
+                let rtc_save = Tpp1RtcSave::from_bytes(bytes);
+
+                self.load_tpp1_save_data(&rtc_save);
+
+                // `last_rtc_second > time(NULL)` is false here.
+                return;
+            }
+
+            if self.cartridge_type.mbc_type == MbcType::Huc3 {
+                if rest.len() < HUC3_RTC_SAVE_SIZE {
+                    break 'reset_rtc;
+                }
+                self.last_rtc_second = le64(&rest[0..8]);
+                self.huc3.minutes = le16(&rest[8..10]);
+                self.huc3.days = le16(&rest[10..12]);
+                self.huc3.alarm_minutes = le16(&rest[12..14]);
+                self.huc3.alarm_days = le16(&rest[14..16]);
+                self.huc3.alarm_enabled = rest[16] != 0;
+                // `last_rtc_second > time(NULL)` is false here.
+                return;
+            }
+
+            let mut rtc_save = [0u8; RTC_SAVE_SIZE];
+            let copied = RTC_SAVE_SIZE.min(rest.len());
+            rtc_save[..copied].copy_from_slice(&rest[..copied]);
+            match rest.len() {
+                RTC_SAVE_SAMEBOY_LEGACY_SIZE => {
+                    self.rtc_real.data.copy_from_slice(&rtc_save[0..5]);
+                    self.rtc_latched.data.copy_from_slice(&rtc_save[0..5]);
+                    self.last_rtc_second = le64(&rtc_save[5..13]);
+                }
+
+                RTC_SAVE_VBA32_SIZE => {
+                    read_vba_rtc_time(&rtc_save[0..VBA_RTC_TIME_SIZE], &mut self.rtc_real);
+                    read_vba_rtc_time(
+                        &rtc_save[VBA_RTC_TIME_SIZE..2 * VBA_RTC_TIME_SIZE],
+                        &mut self.rtc_latched,
+                    );
+                    self.last_rtc_second = le32(&rtc_save[2 * VBA_RTC_TIME_SIZE..]) as u64;
+                }
+
+                RTC_SAVE_VBA64_SIZE => {
+                    read_vba_rtc_time(&rtc_save[0..VBA_RTC_TIME_SIZE], &mut self.rtc_real);
+                    read_vba_rtc_time(
+                        &rtc_save[VBA_RTC_TIME_SIZE..2 * VBA_RTC_TIME_SIZE],
+                        &mut self.rtc_latched,
+                    );
+                    self.last_rtc_second = le64(&rtc_save[2 * VBA_RTC_TIME_SIZE..]);
+                }
+
+                _ => break 'reset_rtc,
+            }
+            // `last_rtc_second > time(NULL)` is false here.
+
+            if self.last_rtc_second < RTC_EPOCH {
+                /* 1/1/97. There weren't any RTC games that time,
+                so if the value we read is lower it means it wasn't
+                really RTC data. */
+                break 'reset_rtc;
+            }
+            // GB_rtc_set_time(gb, time(NULL)) is dropped: no time passes while
+            // the console is off.
+            return;
+        }
+
+        // reset_rtc:
+        self.last_rtc_second = RTC_EPOCH;
+        self.rtc_real.data[RTC_HIGH] |= 0x80; /* This gives the game a hint that the clock should be reset. */
+        if self.cartridge_type.mbc_type == MbcType::Huc3 {
+            self.huc3.days = 0xFFFF;
+            self.huc3.minutes = 0xFFF;
+            self.huc3.alarm_enabled = false;
+        }
     }
 
+    /// `GB_run`: runs one CPU step (an instruction, or an interrupt, halt or stop
+    /// step) and returns the cycles it took, in 8 MHz units.
     pub(crate) fn run(&mut self) -> u32 {
-        todo!("port gb.c: GB_run")
+        self.vblank_just_occured = false;
+
+        // Left out: the Super Game Boy's intro animation, and the debugger.
+        self.cycles_since_run = 0;
+        self.cpu_run();
+        if self.vblank_just_occured {
+            self.update_faux_analog();
+            // Left out: the debugger's async commands and rewind.
+        }
+        if self.io_registers[IO_IF as usize] & 0x10 == 0
+            && (self.io_registers[IO_JOYP as usize] & 0x30) != 0x30
+        {
+            self.joyp_accessed = true;
+        }
+        self.cycles_since_run
     }
 
+    /// `GB_run_frame`: runs until the next vblank and returns how long that took
+    /// on the console, in nanoseconds. SameBoy sets turbo mode for the call so
+    /// that it does not wait; the core never waits.
     pub(crate) fn run_frame(&mut self) -> u64 {
-        todo!("port gb.c: GB_run_frame")
+        self.cycles_since_last_sync = 0;
+        loop {
+            self.run();
+            if self.vblank_just_occured {
+                break;
+            }
+        }
+        /* / 2 because we use 8MHz units */
+        self.cycles_since_last_sync.wrapping_mul(1_000_000_000) / 2 / self.get_clock_rate() as u64
     }
 
+    /// `GB_get_pixels_output`.
     pub(crate) fn get_pixels_output(&self) -> &[u32] {
-        todo!("port gb.c: GB_get_pixels_output")
+        &self.screen
     }
 
+    /// `GB_set_infrared_input`.
     pub(crate) fn set_infrared_input(&mut self, state: bool) {
-        todo!("port gb.c: GB_set_infrared_input")
+        self.infrared_input = state;
     }
 
+    /// `GB_serial_get_data_bit`.
     pub(crate) fn serial_get_data_bit(&mut self) -> bool {
-        todo!("port gb.c: GB_serial_get_data_bit")
+        if self.io_registers[IO_SC as usize] & 0x80 == 0 {
+            /* Disabled serial returns 0 bits */
+            return false;
+        }
+
+        if self.io_registers[IO_SC as usize] & 1 != 0 {
+            /* Internal Clock */
+            self.log(format_args!("Serial read request while using internal clock. \n"));
+            return true;
+        }
+        self.io_registers[IO_SB as usize] & 0x80 != 0
     }
 
+    /// `GB_serial_set_data_bit`.
     pub(crate) fn serial_set_data_bit(&mut self, data: bool) {
-        todo!("port gb.c: GB_serial_set_data_bit")
+        if self.io_registers[IO_SC as usize] & 0x80 == 0 {
+            /* Serial disabled */
+            return;
+        }
+
+        if self.io_registers[IO_SC as usize] & 1 != 0 {
+            /* Internal Clock */
+            self.log(format_args!("Serial write request while using internal clock. \n"));
+            return;
+        }
+
+        self.io_registers[IO_SB as usize] <<= 1;
+        self.io_registers[IO_SB as usize] |= data as u8;
+        self.serial_count = self.serial_count.wrapping_add(1);
+        if self.serial_count == 8 {
+            self.io_registers[IO_SC as usize] &= !0x80;
+            self.io_registers[IO_IF as usize] |= 8;
+            self.serial_count = 0;
+        }
     }
 
     /// `GB_is_cgb`.
@@ -951,48 +1315,371 @@ impl Gb {
         self.cgb_mode
     }
 
+    /// `GB_set_rendering_disabled`.
     pub(crate) fn set_rendering_disabled(&mut self, disabled: bool) {
-        todo!("port gb.c: GB_set_rendering_disabled")
+        self.disable_rendering = disabled;
     }
 
+    /// `reset_ram`: what RAM, HRAM, OAM, wave RAM and the CGB's palettes hold at
+    /// power on, from the console's random numbers. C leaves the order in which
+    /// the operands of `GB_random() | GB_random()` are evaluated open; the
+    /// operators are commutative, so the result is the same.
     fn reset_ram(&mut self) {
-        todo!("port gb.c: reset_ram")
+        match self.model {
+            Model::Mgb | Model::CgbE | Model::AgbA /* Unverified */ | Model::GbpA => {
+                for i in 0..self.ram_size as usize {
+                    self.ram[i] = self.random();
+                }
+            }
+
+            Model::DmgB => {
+                // Left out: the Super Game Boy models (Unverified).
+                for i in 0..self.ram_size as usize {
+                    self.ram[i] = self.random();
+                    if i & 0x100 != 0 {
+                        self.ram[i] &= self.random();
+                    } else {
+                        self.ram[i] |= self.random();
+                    }
+                }
+            }
+
+            // Left out: the Super Game Boy 2.
+            Model::Cgb0 | Model::CgbA | Model::CgbB | Model::CgbC => {
+                for i in 0..self.ram_size as usize {
+                    if (i & 0x808) == 0x800 || (i & 0x808) == 0x008 {
+                        self.ram[i] = 0;
+                    } else {
+                        self.ram[i] = self.random()
+                            | self.random()
+                            | self.random()
+                            | self.random()
+                            | self.random();
+                    }
+                }
+            }
+            Model::CgbD => {
+                for i in 0..self.ram_size as usize {
+                    self.ram[i] = self.random();
+                    if i & 0x800 != 0 {
+                        self.ram[i] &= self.random();
+                    } else {
+                        self.ram[i] |= self.random();
+                    }
+                }
+            }
+        }
+
+        /* HRAM */
+        match self.model {
+            Model::Cgb0
+            | Model::CgbA
+            | Model::CgbB
+            | Model::CgbC
+            | Model::CgbD
+            | Model::CgbE
+            | Model::AgbA
+            | Model::GbpA => {
+                for i in 0..self.hram.len() {
+                    self.hram[i] = self.random();
+                }
+            }
+
+            Model::DmgB | Model::Mgb => {
+                // Left out: the Super Game Boy models (Unverified).
+                for i in 0..self.hram.len() {
+                    if i & 1 != 0 {
+                        self.hram[i] = self.random() | self.random() | self.random();
+                    } else {
+                        self.hram[i] = self.random() & self.random() & self.random();
+                    }
+                }
+            }
+        }
+
+        /* OAM */
+        match self.model {
+            Model::Cgb0
+            | Model::CgbA
+            | Model::CgbB
+            | Model::CgbC
+            | Model::CgbD
+            | Model::CgbE
+            | Model::AgbA
+            | Model::GbpA => { /* Zero'd out by boot ROM anyway */ }
+
+            Model::DmgB | Model::Mgb => {
+                // Left out: the Super Game Boy models (Unverified).
+                for i in 0..self.oam.len() {
+                    if i & 2 != 0 {
+                        self.oam[i] = self.random() & self.random() & self.random();
+                    } else {
+                        self.oam[i] = self.random() | self.random() | self.random();
+                    }
+                }
+            }
+        }
+
+        /* Wave RAM */
+        match self.model {
+            Model::Cgb0
+            | Model::CgbA
+            | Model::CgbB
+            | Model::CgbC
+            | Model::CgbD
+            | Model::CgbE
+            | Model::AgbA
+            | Model::GbpA => { /* Initialized by CGB-A and newer, 0s in CGB-0 */ }
+            Model::Mgb => {
+                for i in 0..(IO_WAV_END - IO_WAV_START) as usize {
+                    if i & 1 != 0 {
+                        self.io_registers[IO_WAV_START as usize + i] =
+                            self.random() & self.random();
+                    } else {
+                        self.io_registers[IO_WAV_START as usize + i] =
+                            self.random() | self.random();
+                    }
+                }
+            }
+            Model::DmgB => {
+                // Left out: the Super Game Boy models (Unverified).
+                for i in 0..(IO_WAV_END - IO_WAV_START) as usize {
+                    if i & 1 != 0 {
+                        self.io_registers[IO_WAV_START as usize + i] =
+                            self.random() & self.random() & self.random();
+                    } else {
+                        self.io_registers[IO_WAV_START as usize + i] =
+                            self.random() | self.random() | self.random();
+                    }
+                }
+            }
+        }
+
+        for i in 0..self.extra_oam.len() {
+            self.extra_oam[i] = self.random();
+        }
+
+        if self.is_cgb() {
+            for i in 0..64 {
+                self.background_palettes_data[i] = self.random(); /* Doesn't really matter as the boot ROM overrides it anyway*/
+                self.object_palettes_data[i] = self.random();
+            }
+            for i in 0..32u8 {
+                self.palette_changed(true, i * 2);
+                self.palette_changed(false, i * 2);
+            }
+        }
+
+        if !self.cartridge_type.has_battery {
+            let mbc_ram_size = self.mbc_ram_size as usize;
+            self.mbc_ram[..mbc_ram_size].fill(0xFF);
+        }
     }
 
+    /// `request_boot_rom`: stores the boot ROM that the model needs in
+    /// `boot_rom_type`, where SameBoy calls its boot ROM load callback.
     fn request_boot_rom(&mut self) {
-        todo!(
-            "port gb.c: request_boot_rom (stores the type in self.boot_rom_type instead of calling back)"
-        )
+        self.boot_rom_type = match self.model {
+            Model::DmgB => BootRomType::Dmg,
+            Model::Mgb => BootRomType::Mgb,
+            // Left out: the Super Game Boy models.
+            Model::Cgb0 => BootRomType::Cgb0,
+            Model::CgbA | Model::CgbB | Model::CgbC | Model::CgbD => BootRomType::Cgb,
+            Model::CgbE => BootRomType::CgbE,
+            Model::AgbA | Model::GbpA => BootRomType::Agb,
+        };
     }
 
+    /// `GB_reset_internal`. A quick reset keeps HRAM, OAM, the palettes and DMA,
+    /// OBP0 and OBP1 instead of making them anew.
     fn reset_internal(&mut self, quick: bool) {
-        todo!("port gb.c: GB_reset_internal")
+        struct PreservedState {
+            hram: [u8; 0xFFFF - 0xFF80],
+            background_palettes_data: [u8; 0x40],
+            object_palettes_data: [u8; 0x40],
+            oam: [u8; 0xA0],
+            extra_oam: [u8; 0xFF00 - 0xFEA0],
+            dma: u8,
+            obp0: u8,
+            obp1: u8,
+        }
+
+        let preserved_state = if quick {
+            Some(PreservedState {
+                hram: self.hram,
+                background_palettes_data: self.background_palettes_data,
+                object_palettes_data: self.object_palettes_data,
+                oam: self.oam,
+                extra_oam: self.extra_oam,
+                dma: self.io_registers[IO_DMA as usize],
+                obp0: self.io_registers[IO_OBP0 as usize],
+                obp1: self.io_registers[IO_OBP1 as usize],
+            })
+        } else {
+            None
+        };
+
+        let mbc_ram_size = self.mbc_ram_size;
+        let model = self.model;
+        // Left out: the accessory.
+        self.update_clock_rate();
+        // memset(gb, 0, GB_SECTION_OFFSET(unsaved)), keeping the rtc section.
+        for section in SAVED_SECTIONS {
+            if section != Section::rtc {
+                self.clear_section(section);
+            }
+        }
+        self.model = model;
+        // Left out: the accessory, and the state's version (SameBoy's own save
+        // states).
+
+        self.reset_mbc();
+
+        // `last_rtc_second = time(NULL)` is dropped: the RTC keeps the console's
+        // own clock (PORTING.md, "Time").
+        self.cgb_ram_bank = 1;
+        self.io_registers[IO_JOYP as usize] = 0xCF;
+        self.mbc_ram_size = mbc_ram_size;
+        if self.is_cgb() {
+            self.ram_size = 0x1000 * 8;
+            self.vram_size = 0x2000 * 2;
+            let vram_size = self.vram_size as usize;
+            self.vram[..vram_size].fill(0);
+            self.cgb_mode = true;
+            self.object_priority = OBJECT_PRIORITY_INDEX;
+        } else {
+            self.ram_size = 0x2000;
+            self.vram_size = 0x2000;
+            let vram_size = self.vram_size as usize;
+            self.vram[..vram_size].fill(0);
+            self.object_priority = OBJECT_PRIORITY_X;
+            self.update_dmg_palette();
+        }
+
+        self.serial_mask = 0x80;
+        self.io_registers[IO_SC as usize] = 0x7E;
+        self.accessed_oam_row = -1i8 as u8;
+        self.dma_current_dest = 0xA1;
+
+        // Left out: the Super Game Boy (GB_is_hle_sgb is false, gb->sgb is NULL).
+
+        self.set_internal_div_counter(8);
+        /* TODO: AGS-101 is inverted in comparison to AGS-001 and AGB */
+        self.is_odd_frame = self.model > Model::CgbE;
+
+        // Left out: the debugger's nontrivial_jump_state.
+
+        if let Some(preserved_state) = preserved_state {
+            self.hram = preserved_state.hram;
+            self.background_palettes_data = preserved_state.background_palettes_data;
+            self.object_palettes_data = preserved_state.object_palettes_data;
+            self.oam = preserved_state.oam;
+            self.extra_oam = preserved_state.extra_oam;
+            self.io_registers[IO_DMA as usize] = preserved_state.dma;
+            self.io_registers[IO_OBP0 as usize] = preserved_state.obp0;
+            self.io_registers[IO_OBP1 as usize] = preserved_state.obp1;
+        } else {
+            self.reset_ram();
+            /* These are not deterministic, but 00 (CGB) and FF (DMG) are the most common initial values by far.
+            The retain their previous values on quick resets */
+            let value = if self.is_cgb() { 0x00 } else { 0xFF };
+            self.io_registers[IO_DMA as usize] = value;
+            self.io_registers[IO_OBP0 as usize] = value;
+            self.io_registers[IO_OBP1 as usize] = value;
+        }
+        // Left out: `apu.apu_cycles_in_2mhz = true` (the field is only for
+        // SameBoy's old save states) and the state's magic.
+
+        self.request_boot_rom();
+        // Left out: rewind.
     }
 
+    /// `GB_reset`.
     pub(crate) fn reset(&mut self) {
-        todo!("port gb.c: GB_reset")
+        self.reset_internal(false);
     }
 
+    /// `GB_quick_reset`.
     pub(crate) fn quick_reset(&mut self) {
-        todo!("port gb.c: GB_quick_reset")
+        self.reset_internal(true);
     }
 
+    /// `GB_switch_model_and_reset`. `realloc` keeps what fits, and new bytes are 0
+    /// until `reset_ram` fills them.
     pub(crate) fn switch_model_and_reset(&mut self, model: Model) {
-        todo!("port gb.c: GB_switch_model_and_reset")
+        // Left out: the cheat search.
+
+        self.model = model;
+        if self.is_cgb() {
+            self.ram_size = 0x1000 * 8;
+            self.vram_size = 0x2000 * 2;
+        } else {
+            self.ram_size = 0x2000;
+            self.vram_size = 0x2000;
+        }
+        self.ram.resize(self.ram_size as usize, 0);
+        self.vram.resize(self.vram_size as usize, 0);
+        // Left out: the debugger's undo state, and rewind.
+        self.reset();
+        // Left out: load_default_border.
     }
 
     /// `GB_get_direct_access`: the memory and its current bank. The size is the
     /// slice's length.
     pub(crate) fn get_direct_access(&mut self, access: DirectAccess) -> (&mut [u8], u16) {
-        todo!("port gb.c: GB_get_direct_access")
+        match access {
+            DirectAccess::Rom => {
+                let bank =
+                    (self.mbc_rom_bank as u32 & (self.rom_size / 0x4000).wrapping_sub(1)) as u16;
+                let size = self.rom_size as usize;
+                (&mut self.rom[..size], bank)
+            }
+            DirectAccess::Rom0 => {
+                let bank =
+                    (self.mbc_rom0_bank as u32 & (self.rom_size / 0x4000).wrapping_sub(1)) as u16;
+                let size = self.rom_size as usize;
+                (&mut self.rom[..size], bank)
+            }
+            DirectAccess::Ram => {
+                let bank = self.cgb_ram_bank as u16;
+                let size = self.ram_size as usize;
+                (&mut self.ram[..size], bank)
+            }
+            DirectAccess::CartRam => {
+                let bank = (self.mbc_ram_bank as u32 & (self.mbc_ram_size / 0x2000).wrapping_sub(1))
+                    as u16;
+                let size = self.mbc_ram_size as usize;
+                (&mut self.mbc_ram[..size], bank)
+            }
+            DirectAccess::Vram => {
+                let bank = self.cgb_vram_bank as u16;
+                let size = self.vram_size as usize;
+                (&mut self.vram[..size], bank)
+            }
+            DirectAccess::Hram => (&mut self.hram[..], 0),
+            DirectAccess::Io => (&mut self.io_registers[..], 0),
+            DirectAccess::BootRom => {
+                let size = if self.is_cgb() { self.boot_rom.len() } else { 0x100 };
+                (&mut self.boot_rom[..size], 0)
+            }
+            DirectAccess::Oam => (&mut self.oam[..], 0),
+            DirectAccess::Bgp => (&mut self.background_palettes_data[..], 0),
+            DirectAccess::Obp => (&mut self.object_palettes_data[..], 0),
+            DirectAccess::Ie => (core::slice::from_mut(&mut self.interrupt_enable), 0),
+        }
     }
 
+    /// `GB_get_registers`.
     pub(crate) fn get_registers(&mut self) -> &mut [u16; REGISTERS_16_BIT] {
-        todo!("port gb.c: GB_get_registers")
+        &mut self.registers
     }
 
+    /// `GB_set_clock_multiplier`.
     pub(crate) fn set_clock_multiplier(&mut self, multiplier: f64) {
-        todo!("port gb.c: GB_set_clock_multiplier")
+        if multiplier != self.clock_multiplier {
+            self.clock_multiplier = multiplier;
+            self.update_clock_rate();
+        }
     }
 
     /// `GB_get_clock_rate`.
@@ -1005,48 +1692,305 @@ impl Gb {
         self.unmultiplied_clock_rate
     }
 
+    /// `GB_update_clock_rate`.
     pub(crate) fn update_clock_rate(&mut self) {
-        todo!("port gb.c: GB_update_clock_rate")
+        // Left out: the Super Game Boy's PAL and NTSC frequencies.
+        self.unmultiplied_clock_rate = CPU_FREQUENCY;
+
+        self.clock_rate = (self.unmultiplied_clock_rate as f64 * self.clock_multiplier) as u32;
+        self.set_sample_rate(self.apu_output.sample_rate);
     }
 
-    pub(crate) fn time_to_alarm(&mut self) -> u32 {
-        todo!("port gb.c: GB_time_to_alarm (time(NULL) is self.last_rtc_second, see PORTING.md)")
+    /// `GB_time_to_alarm`. `time(NULL) % 60` is the console's own clock
+    /// (PORTING.md, "Time").
+    pub(crate) fn time_to_alarm(&self) -> u32 {
+        if self.cartridge_type.mbc_type != MbcType::Huc3 {
+            return 0;
+        }
+        if !self.huc3.alarm_enabled {
+            return 0;
+        }
+        if self.huc3.alarm_days & 0x2000 == 0 {
+            return 0;
+        }
+        let current_time = ((self.huc3.days & 0x1FFF) as u64 * 24 * 60 * 60
+            + self.huc3.minutes as u64 * 60
+            + (self.last_rtc_second % 60)) as u32;
+        let alarm_time = ((self.huc3.alarm_days & 0x1FFF) as u32 * 24 * 60 * 60)
+            .wrapping_add((self.huc3.alarm_minutes as u32).wrapping_mul(60));
+        if current_time > alarm_time {
+            return 0;
+        }
+        alarm_time - current_time
     }
 
-    pub(crate) fn rom_supports_alarms(&mut self) -> bool {
-        todo!("port gb.c: GB_rom_supports_alarms")
+    /// `GB_rom_supports_alarms`.
+    pub(crate) fn rom_supports_alarms(&self) -> bool {
+        self.cartridge_type.mbc_type == MbcType::Huc3
     }
 
-    pub(crate) fn has_accelerometer(&mut self) -> bool {
-        todo!("port gb.c: GB_has_accelerometer")
+    /// `GB_has_accelerometer`.
+    pub(crate) fn has_accelerometer(&self) -> bool {
+        self.cartridge_type.mbc_type == MbcType::Mbc7
     }
 
+    /// `GB_set_accelerometer_values`.
     pub(crate) fn set_accelerometer_values(&mut self, x: f64, y: f64) {
-        todo!("port gb.c: GB_set_accelerometer_values")
+        self.accelerometer_x = x;
+        self.accelerometer_y = y;
     }
 
+    /// `GB_set_open_bus_decay_time`.
     pub(crate) fn set_open_bus_decay_time(&mut self, decay: u32) {
-        todo!("port gb.c: GB_set_open_bus_decay_time")
+        self.data_bus_decay = decay;
     }
 
+    /// `GB_get_rom_title`: the header's title, up to its first byte that is not
+    /// printable ASCII, padded with zeros.
     pub(crate) fn get_rom_title(&self, title: &mut [u8; 17]) {
-        todo!("port gb.c: GB_get_rom_title")
+        title.fill(0);
+        if self.rom_size >= 0x4000 {
+            for i in 0..0x10 {
+                if self.rom[0x134 + i] < 0x20 || self.rom[0x134 + i] >= 0x80 {
+                    break;
+                }
+                title[i] = self.rom[0x134 + i];
+            }
+        }
     }
 
-    pub(crate) fn get_battery_dirty(&mut self) -> bool {
-        todo!("port gb.c: GB_get_battery_dirty")
+    /// `GB_get_battery_dirty`.
+    pub(crate) fn get_battery_dirty(&self) -> bool {
+        if self.save_battery_size() == 0 {
+            return false;
+        }
+        self.battery_dirty
     }
 
+    /// `GB_clear_battery_dirty`.
     pub(crate) fn clear_battery_dirty(&mut self) {
-        todo!("port gb.c: GB_clear_battery_dirty")
+        self.battery_dirty = false;
     }
 
-    pub(crate) fn get_rom_crc32(&mut self) -> u32 {
-        todo!("port gb.c: GB_get_rom_crc32")
+    /// `GB_get_rom_crc32`: the CRC-32 (IEEE 802.3) of the ROM as loaded, padding
+    /// included.
+    pub(crate) fn get_rom_crc32(&self) -> u32 {
+        let mut ret: u32 = 0xFFFF_FFFF;
+        for byte in &self.rom[..self.rom_size as usize] {
+            ret = CRC32_TABLE[((ret ^ *byte as u32) & 0xFF) as usize] ^ (ret >> 8);
+        }
+        !ret
     }
 }
 
+/// The `table` of `GB_get_rom_crc32`: the reflected CRC-32 table of polynomial
+/// 0xEDB88320, the same 256 values that SameBoy lists.
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
 /// `rounded_rom_size`: rounded up to a bank, then to a power of two, at least 0x8000.
 fn rounded_rom_size(size: usize) -> usize {
-    todo!("port gb.c: rounded_rom_size")
+    let mut size = size.wrapping_add(0x3FFF) & !0x3FFF; /* Round to bank */
+    /* And then round to a power of two */
+    while size & size.wrapping_sub(1) != 0 {
+        /* I promise this works. */
+        size |= size >> 1;
+        size = size.wrapping_add(1);
+    }
+    if size < 0x8000 {
+        size = 0x8000;
+    }
+    size
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mbc::{CART_DEFS, TPP1_CART};
+
+    /// A console as `memset` leaves it, with a cartridge of this header type and
+    /// RAM size, and no ROM beyond the header.
+    fn with_cartridge(cartridge: Cartridge, mbc_ram_size: u32) -> Gb {
+        let mut gb = Gb::zeroed();
+        gb.cartridge_type = cartridge;
+        gb.rom_size = 0x8000;
+        gb.rom = vec![0xFF; 0x8000];
+        gb.mbc_ram_size = mbc_ram_size;
+        gb.mbc_ram = vec![0; mbc_ram_size as usize];
+        gb
+    }
+
+    #[test]
+    fn a_rom_is_rounded_up_to_a_power_of_two_banks_and_at_least_32_kib() {
+        assert_eq!(rounded_rom_size(0), 0x8000);
+        assert_eq!(rounded_rom_size(1), 0x8000);
+        assert_eq!(rounded_rom_size(0x8000), 0x8000);
+        assert_eq!(rounded_rom_size(0x8001), 0x10000);
+        assert_eq!(rounded_rom_size(0x14000), 0x20000);
+        assert_eq!(rounded_rom_size(0x100000), 0x100000);
+    }
+
+    #[test]
+    fn the_crc32_table_is_the_one_sameboy_lists() {
+        assert_eq!(CRC32_TABLE[0], 0x0000_0000);
+        assert_eq!(CRC32_TABLE[1], 0x7707_3096);
+        assert_eq!(CRC32_TABLE[128], 0xEDB8_8320);
+        assert_eq!(CRC32_TABLE[255], 0x2D02_EF8D);
+    }
+
+    #[test]
+    fn the_rom_crc32_is_the_standard_crc32() {
+        let mut gb = Gb::zeroed();
+        gb.rom = b"123456789".to_vec();
+        gb.rom_size = 9;
+        assert_eq!(gb.get_rom_crc32(), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn the_title_stops_at_the_first_byte_that_is_not_printable() {
+        let mut gb = with_cartridge(CART_DEFS[0], 0);
+        gb.rom[0x134..0x144].copy_from_slice(b"MADE UP TITLE\0XY");
+        let mut title = [0xAA; 17];
+        gb.get_rom_title(&mut title);
+        assert_eq!(&title, b"MADE UP TITLE\0\0\0\0");
+    }
+
+    #[test]
+    fn a_cartridge_without_a_battery_saves_nothing() {
+        let gb = with_cartridge(CART_DEFS[0x02], 0x2000);
+        assert_eq!(gb.save_battery_size(), 0);
+        let mut buffer = [0u8; 4];
+        assert_eq!(gb.save_battery_to_buffer(&mut buffer), 0);
+    }
+
+    #[test]
+    fn a_battery_buffer_that_is_too_small_is_refused() {
+        let gb = with_cartridge(CART_DEFS[0x03], 0x2000);
+        let mut buffer = vec![0u8; 0x1FFF];
+        assert_eq!(gb.save_battery_to_buffer(&mut buffer), EIO);
+    }
+
+    #[test]
+    fn an_mbc3_save_is_its_ram_then_the_rtc_in_the_48_byte_vba_layout() {
+        let mut gb = with_cartridge(CART_DEFS[0x10], 0x2000);
+        gb.mbc_ram[0] = 0x12;
+        gb.mbc_ram[0x1FFF] = 0x34;
+        gb.rtc_real.data = [1, 2, 3, 4, 5];
+        gb.rtc_latched.data = [6, 7, 8, 9, 10];
+        gb.last_rtc_second = 900_000_000;
+        assert_eq!(gb.save_battery_size(), 0x2000 + 48);
+
+        let mut save = vec![0xEEu8; 0x2000 + 48];
+        assert_eq!(gb.save_battery_to_buffer(&mut save), 0);
+        assert_eq!((save[0], save[0x1FFF]), (0x12, 0x34));
+        let rtc = &save[0x2000..];
+        assert_eq!(&rtc[0..8], &[1, 0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(rtc[16], 5);
+        assert_eq!(rtc[20], 6);
+        assert_eq!(rtc[36], 10);
+        assert_eq!(&rtc[40..48], &900_000_000u64.to_le_bytes());
+
+        let mut loaded = with_cartridge(CART_DEFS[0x10], 0x2000);
+        loaded.load_battery_from_buffer(&save);
+        assert_eq!(loaded.mbc_ram, gb.mbc_ram);
+        assert_eq!(loaded.rtc_real, gb.rtc_real);
+        assert_eq!(loaded.rtc_latched, gb.rtc_latched);
+        assert_eq!(loaded.last_rtc_second, 900_000_000);
+    }
+
+    #[test]
+    fn a_save_without_rtc_data_resets_the_rtc_and_hints_the_game() {
+        let mut gb = with_cartridge(CART_DEFS[0x10], 0x2000);
+        gb.last_rtc_second = 900_000_000;
+        gb.load_battery_from_buffer(&[0x42; 0x2000]);
+        assert_eq!(gb.mbc_ram, vec![0x42; 0x2000]);
+        assert_eq!(gb.last_rtc_second, RTC_EPOCH);
+        assert_eq!(gb.rtc_real.data[RTC_HIGH] & 0x80, 0x80);
+    }
+
+    #[test]
+    fn rtc_data_from_before_1997_is_not_taken_as_rtc_data() {
+        let mut gb = with_cartridge(CART_DEFS[0x10], 0);
+        let mut save = [0u8; 44];
+        save[40..44].copy_from_slice(&1000u32.to_le_bytes());
+        gb.load_battery_from_buffer(&save);
+        assert_eq!(gb.last_rtc_second, RTC_EPOCH);
+    }
+
+    #[test]
+    fn a_tpp1_save_ends_with_its_magic_version_and_swapped_rtc_bytes() {
+        let mut gb = with_cartridge(TPP1_CART, 0x2000);
+        gb.rom[0x153] = 8;
+        gb.tpp1_mr4 = 4;
+        gb.rtc_real.data = [10, 20, 30, 40, 0];
+        gb.last_rtc_second = 0x0102_0304_0506_0708;
+        let mut save = vec![0u8; gb.save_battery_size() as usize];
+        assert_eq!(save.len(), 0x2000 + 20);
+        assert_eq!(gb.save_battery_to_buffer(&mut save), 0);
+        let rtc = &save[0x2000..];
+        assert_eq!(&rtc[0..8], b"TPP1\x01\x00\x04\x00");
+        assert_eq!(&rtc[8..16], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(&rtc[16..20], &[40, 30, 20, 10]);
+
+        let mut loaded = with_cartridge(TPP1_CART, 0x2000);
+        loaded.load_battery_from_buffer(&save);
+        assert_eq!(loaded.tpp1_mr4, 4);
+        assert_eq!(&loaded.rtc_real.data[0..4], &[10, 20, 30, 40]);
+        assert_eq!(loaded.last_rtc_second, 0x0102_0304_0506_0708);
+    }
+
+    #[test]
+    fn a_huc3_save_keeps_its_clock_and_alarm() {
+        let mut gb = with_cartridge(CART_DEFS[0xFE], 0x2000);
+        gb.huc3.minutes = 0x123;
+        gb.huc3.days = 1;
+        gb.huc3.alarm_minutes = 0x78;
+        gb.huc3.alarm_days = 0x2009;
+        gb.huc3.alarm_enabled = true;
+        gb.last_rtc_second = RTC_EPOCH + 61;
+        let mut save = vec![0u8; gb.save_battery_size() as usize];
+        assert_eq!(save.len(), 0x2000 + 17);
+        assert_eq!(gb.save_battery_to_buffer(&mut save), 0);
+
+        let mut loaded = with_cartridge(CART_DEFS[0xFE], 0x2000);
+        loaded.load_battery_from_buffer(&save);
+        assert_eq!(loaded.huc3, gb.huc3);
+        assert_eq!(loaded.last_rtc_second, RTC_EPOCH + 61);
+        assert!(loaded.time_to_alarm() > 0);
+    }
+
+    #[test]
+    fn the_serial_port_shifts_in_eight_external_bits_then_interrupts() {
+        let mut gb = Gb::zeroed();
+        gb.io_registers[IO_SC as usize] = 0x80;
+        for _ in 0..7 {
+            gb.serial_set_data_bit(true);
+        }
+        assert_eq!(gb.io_registers[IO_IF as usize] & 8, 0);
+        gb.serial_set_data_bit(false);
+        assert_eq!(gb.io_registers[IO_SB as usize], 0xFE);
+        assert_eq!(gb.io_registers[IO_SC as usize], 0);
+        assert_eq!(gb.io_registers[IO_IF as usize] & 8, 8);
+    }
+
+    #[test]
+    fn a_boot_rom_shorter_than_the_space_is_padded_with_ff() {
+        let mut gb = Gb::zeroed();
+        gb.load_boot_rom_from_buffer(&[1, 2, 3]);
+        assert_eq!(&gb.boot_rom[0..4], &[1, 2, 3, 0xFF]);
+        assert_eq!(gb.boot_rom[0x8FF], 0xFF);
+    }
 }

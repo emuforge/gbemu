@@ -311,3 +311,35 @@ The core reads no clock, random source, file or environment variable.
   programs whose license allows it in git.
 - `cargo build -p gbemu-core` and `cargo clippy -p gbemu-core --all-targets --
   -D warnings` pass when you are done, and `cargo fmt` has been run.
+
+## The machine and its public API
+
+- **Battery saves** are SameBoy's bytes, laid out as SameBoy lays out its packed
+  structs on the little-endian, 64-bit machines whose saves it reads and writes:
+  RAM, then for an MBC3 clock `rtc_save.vba64` (48 bytes: `rtc_real` and
+  `rtc_latched`, each byte followed by 3 bytes of zero padding, then
+  `last_rtc_second` as a little-endian `u64`), for HuC3 `GB_huc3_rtc_time_t`
+  (17 bytes, little-endian) and for TPP1 `tpp1_rtc_save_t` (20 bytes; `magic` and
+  `version` big-endian). Loading also takes `vba32` (44 bytes) and
+  `sameboy_legacy` (13 bytes, its `time_t` read as a little-endian `u64`).
+- **What reset drops**: `gb->apu.apu_cycles_in_2mhz = true` (the field is only for
+  SameBoy's old save states), `gb->version` and `gb->magic`.
+- **The CRC-32 table** of `GB_get_rom_crc32` is computed by a `const` block; a
+  test checks it against SameBoy's listed values.
+- **Getters that only read** take `&self`: `save_battery_size`,
+  `save_battery_to_buffer`, `get_battery_dirty`, `time_to_alarm`,
+  `rom_supports_alarms`, `has_accelerometer`, `get_rom_crc32`.
+- **The public API** in `lib.rs` (`GameBoy`) is SameBoy's calls in this order:
+  - `GameBoy::new(model, boot_rom, seed)` is `GB_init`, then
+    `GB_load_boot_rom_from_buffer`, `random_seed(seed)` and `GB_reset`, so that
+    the power-on RAM comes from the user's seed (`init`'s own reset draws from
+    seed 0 first; the same calls give the same console). The boot ROM image must
+    be the model's size, 256 or 2304 bytes.
+  - `load_rom` is `GB_load_rom_from_buffer` then `GB_reset`: a cartridge is put in
+    and the console turned on, as a front end of SameBoy does. ROM images over
+    2 GiB are refused, as their rounded size would not fit `rom_size`.
+  - `run_frame(buttons)` empties `apu_output.samples`, calls `GB_set_key_mask`
+    with the bits in SameBoy's key order, then `GB_run_frame`. The picture is
+    `screen`, the sound `apu_output.samples` of that frame.
+  - The template's `PowerOn { ram_fill, seed }` is gone: what RAM holds at power
+    on is SameBoy's per model, from the seed.

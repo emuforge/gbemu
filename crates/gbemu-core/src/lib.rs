@@ -5,6 +5,13 @@
 //! The core has no window, sound device, gamepad, clock or file dialog: a mode
 //! gives it input and shows what it makes. The same settings, game and input
 //! give the same output on every machine.
+//!
+//! A [`GameBoy`] is made for a [`Model`] from the image of the boot ROM it runs
+//! first (gbemu supplies its own) and a seed for what its RAM holds at power on.
+//! The game is given as bytes with [`GameBoy::load_rom`], and battery saves go in
+//! and out as bytes. [`GameBoy::run_frame`] runs the console to its next frame
+//! with the buttons held; then [`GameBoy::frame`] has the picture and
+//! [`GameBoy::samples`] the sound of that frame.
 #![forbid(unsafe_code)]
 // Until the port is complete.
 #![allow(dead_code, unused)]
@@ -24,13 +31,347 @@ mod random;
 mod rumble;
 mod timing;
 
-/// What has to be the same for two runs to be the same.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PowerOn {
-    /// What every byte of RAM holds when the console is turned on.
-    pub ram_fill: u8,
-    /// What the console's random numbers, if it has any, start from.
-    pub seed: u64,
+use core::fmt;
+
+use display::{Color, ColorCorrectionMode, Palette};
+use gb::{Gb, LCDC_PERIOD};
+
+/// The width of the picture, in pixels.
+pub const SCREEN_WIDTH: usize = display::WIDTH as usize;
+/// The height of the picture, in pixels.
+pub const SCREEN_HEIGHT: usize = display::LINES as usize;
+
+/// The bits of the buttons held, for [`GameBoy::run_frame`], in SameBoy's key
+/// order.
+pub mod button {
+    /// Right on the control pad.
+    pub const RIGHT: u8 = 1 << 0;
+    /// Left on the control pad.
+    pub const LEFT: u8 = 1 << 1;
+    /// Up on the control pad.
+    pub const UP: u8 = 1 << 2;
+    /// Down on the control pad.
+    pub const DOWN: u8 = 1 << 3;
+    /// A.
+    pub const A: u8 = 1 << 4;
+    /// B.
+    pub const B: u8 = 1 << 5;
+    /// Select.
+    pub const SELECT: u8 = 1 << 6;
+    /// Start.
+    pub const START: u8 = 1 << 7;
+}
+
+/// A console: which Game Boy or Game Boy Color, down to its revision, as they
+/// differ in what their RAM holds at power on and in their timing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Model {
+    /// The Game Boy (DMG-01), CPU revision B.
+    DmgB,
+    /// The Game Boy Pocket and Game Boy Light.
+    Mgb,
+    /// The Game Boy Color, CPU revision 0.
+    Cgb0,
+    /// The Game Boy Color, CPU revision A.
+    CgbA,
+    /// The Game Boy Color, CPU revision B.
+    CgbB,
+    /// The Game Boy Color, CPU revision C.
+    CgbC,
+    /// The Game Boy Color, CPU revision D.
+    CgbD,
+    /// The Game Boy Color, CPU revision E.
+    CgbE,
+    /// The Game Boy Advance, running a Game Boy or Game Boy Color game.
+    AgbA,
+    /// The Game Boy Player: a Game Boy Advance in a GameCube.
+    GbpA,
+}
+
+impl Model {
+    /// The size of this model's boot ROM, in bytes: 256 for the Game Boy and the
+    /// Pocket, 2304 for the Color and the Advance.
+    pub const fn boot_rom_size(self) -> usize {
+        if self.is_color() { 0x900 } else { 0x100 }
+    }
+
+    /// Whether this model can run Game Boy Color games.
+    pub const fn is_color(self) -> bool {
+        !matches!(self, Model::DmgB | Model::Mgb)
+    }
+
+    const fn internal(self) -> model::Model {
+        match self {
+            Model::DmgB => model::Model::DmgB,
+            Model::Mgb => model::Model::Mgb,
+            Model::Cgb0 => model::Model::Cgb0,
+            Model::CgbA => model::Model::CgbA,
+            Model::CgbB => model::Model::CgbB,
+            Model::CgbC => model::Model::CgbC,
+            Model::CgbD => model::Model::CgbD,
+            Model::CgbE => model::Model::CgbE,
+            Model::AgbA => model::Model::AgbA,
+            Model::GbpA => model::Model::GbpA,
+        }
+    }
+}
+
+/// How the Game Boy Color's colours are shown on a modern screen, as SameBoy
+/// offers it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ColorCorrection {
+    /// The colours as the game wrote them, scaled to 8 bits.
+    #[default]
+    Disabled,
+    /// The brightness curves of the console's screen.
+    CorrectCurves,
+    /// A modern screen's colours, balanced.
+    ModernBalanced,
+    /// A modern screen's colours, with more contrast.
+    ModernBoostContrast,
+    /// Less contrast, as on the console's screen.
+    ReduceContrast,
+    /// Even less contrast.
+    LowContrast,
+    /// A modern screen's colours, as close as SameBoy measures them.
+    ModernAccurate,
+}
+
+impl ColorCorrection {
+    const fn internal(self) -> ColorCorrectionMode {
+        match self {
+            ColorCorrection::Disabled => ColorCorrectionMode::Disabled,
+            ColorCorrection::CorrectCurves => ColorCorrectionMode::CorrectCurves,
+            ColorCorrection::ModernBalanced => ColorCorrectionMode::ModernBalanced,
+            ColorCorrection::ModernBoostContrast => ColorCorrectionMode::ModernBoostContrast,
+            ColorCorrection::ReduceContrast => ColorCorrectionMode::ReduceContrast,
+            ColorCorrection::LowContrast => ColorCorrectionMode::LowContrast,
+            ColorCorrection::ModernAccurate => ColorCorrectionMode::ModernAccurate,
+        }
+    }
+}
+
+/// The four shades of the monochrome models' screen, as SameBoy offers them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DmgPalette {
+    /// Black, two greys and white.
+    #[default]
+    Grey,
+    /// The green of the Game Boy's screen.
+    Dmg,
+    /// The Game Boy Pocket's screen.
+    Mgb,
+    /// The Game Boy Light's screen, lit.
+    Gbl,
+    /// Five colours as `[red, green, blue]`: the four shades, darkest first, then
+    /// the colour of the screen when it is off.
+    Custom([[u8; 3]; 5]),
+}
+
+impl DmgPalette {
+    fn internal(self) -> Palette {
+        match self {
+            DmgPalette::Grey => display::PALETTE_GREY,
+            DmgPalette::Dmg => display::PALETTE_DMG,
+            DmgPalette::Mgb => display::PALETTE_MGB,
+            DmgPalette::Gbl => display::PALETTE_GBL,
+            DmgPalette::Custom(colors) => {
+                Palette { colors: colors.map(|[r, g, b]| Color { r, g, b }) }
+            }
+        }
+    }
+}
+
+/// What the core refuses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The boot ROM image is not the size of the model's boot ROM.
+    BootRomSize {
+        /// The model.
+        model: Model,
+        /// The size of its boot ROM ([`Model::boot_rom_size`]).
+        expected: usize,
+        /// The size of the image given.
+        given: usize,
+    },
+    /// The ROM image is larger than the 2 GiB that the core can map.
+    RomTooLarge {
+        /// The size of the image given.
+        given: usize,
+    },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::BootRomSize { model, expected, given } => write!(
+                f,
+                "the boot ROM of {model:?} is {expected} bytes, and the image given is {given}"
+            ),
+            Error::RomTooLarge { given } => {
+                write!(f, "the ROM image is {given} bytes, more than the {MAX_ROM_SIZE} that fit")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// The largest ROM image: rounded up to a power of two, its size still fits
+/// SameBoy's 32-bit `rom_size`.
+const MAX_ROM_SIZE: usize = 0x8000_0000;
+
+fn check_boot_rom(model: Model, boot_rom: &[u8]) -> Result<(), Error> {
+    if boot_rom.len() != model.boot_rom_size() {
+        return Err(Error::BootRomSize {
+            model,
+            expected: model.boot_rom_size(),
+            given: boot_rom.len(),
+        });
+    }
+    Ok(())
+}
+
+/// A Game Boy or Game Boy Color, with or without a cartridge.
+pub struct GameBoy {
+    gb: Box<Gb>,
+    model: Model,
+}
+
+impl GameBoy {
+    /// A console of this model, turned on, that runs `boot_rom` first. `seed`
+    /// decides what its RAM holds at power on: the same seed gives the same
+    /// console. Without a cartridge it shows what the boot ROM does without one.
+    pub fn new(model: Model, boot_rom: &[u8], seed: u64) -> Result<GameBoy, Error> {
+        check_boot_rom(model, boot_rom)?;
+        let mut gb = Box::new(Gb::init(model.internal()));
+        gb.load_boot_rom_from_buffer(boot_rom);
+        gb.random_seed(seed);
+        gb.reset();
+        Ok(GameBoy { gb, model })
+    }
+
+    /// The model.
+    pub fn model(&self) -> Model {
+        self.model
+    }
+
+    /// Turns the console into another model, with that model's boot ROM, and
+    /// turns it on again. The cartridge and its battery RAM stay.
+    pub fn switch_model(&mut self, model: Model, boot_rom: &[u8]) -> Result<(), Error> {
+        check_boot_rom(model, boot_rom)?;
+        self.gb.load_boot_rom_from_buffer(boot_rom);
+        self.gb.switch_model_and_reset(model.internal());
+        self.model = model;
+        Ok(())
+    }
+
+    /// Puts in the cartridge whose ROM image this is, and turns the console on
+    /// again. The cartridge's mapper, RAM, battery and clock are those that its
+    /// header names. Its battery RAM starts empty: load a save with
+    /// [`GameBoy::load_battery`].
+    pub fn load_rom(&mut self, rom: &[u8]) -> Result<(), Error> {
+        if rom.len() > MAX_ROM_SIZE {
+            return Err(Error::RomTooLarge { given: rom.len() });
+        }
+        self.gb.load_rom_from_buffer(rom);
+        self.gb.reset();
+        Ok(())
+    }
+
+    /// Turns the console off and on again. The cartridge, its battery RAM and
+    /// its clock stay.
+    pub fn reset(&mut self) {
+        self.gb.reset();
+    }
+
+    /// Runs the console to the end of its next frame, with these buttons held
+    /// (bits of [`button`]). The picture and the sound of the frame are then in
+    /// [`GameBoy::frame`] and [`GameBoy::samples`].
+    pub fn run_frame(&mut self, buttons: u8) {
+        self.gb.apu_output.samples.clear();
+        self.gb.set_key_mask(buttons);
+        self.gb.run_frame();
+    }
+
+    /// The picture: [`SCREEN_WIDTH`] × [`SCREEN_HEIGHT`] pixels, row by row from
+    /// the top left. Each pixel is red in its low byte, then green, blue and
+    /// 0xFF, so its `to_le_bytes` are RGBA.
+    pub fn frame(&self) -> &[u32] {
+        self.gb.get_pixels_output()
+    }
+
+    /// The frames per second, about 59.73: the console's clock divided by the
+    /// cycles of a frame. [`GameBoy::frame_rate_fraction`] has it exactly.
+    pub fn frame_rate(&self) -> f64 {
+        self.gb.get_clock_rate() as f64 / LCDC_PERIOD as f64
+    }
+
+    /// The frames per second as a fraction: (numerator, denominator).
+    pub fn frame_rate_fraction(&self) -> (u32, u32) {
+        (self.gb.get_clock_rate(), LCDC_PERIOD)
+    }
+
+    /// Sets the samples per second of the sound. At 0, the default, the console
+    /// makes no sound.
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        self.gb.set_sample_rate(sample_rate);
+    }
+
+    /// The samples per second of the sound.
+    pub fn sample_rate(&self) -> u32 {
+        self.gb.apu_output.sample_rate
+    }
+
+    /// The sound of the last frame: stereo samples as `[left, right]`, at
+    /// [`GameBoy::sample_rate`].
+    pub fn samples(&self) -> impl ExactSizeIterator<Item = [i16; 2]> + '_ {
+        self.gb.apu_output.samples.iter().map(|sample| [sample.left, sample.right])
+    }
+
+    /// Sets how the Game Boy Color's colours are shown. The monochrome models'
+    /// shades are set with [`GameBoy::set_dmg_palette`].
+    pub fn set_color_correction(&mut self, mode: ColorCorrection) {
+        self.gb.set_color_correction_mode(mode.internal());
+    }
+
+    /// Sets the shades of the monochrome models' screen.
+    pub fn set_dmg_palette(&mut self, palette: DmgPalette) {
+        self.gb.set_palette(Some(palette.internal()));
+    }
+
+    /// The size of the cartridge's battery save, in bytes, or 0 if it keeps
+    /// nothing.
+    pub fn battery_size(&self) -> usize {
+        self.gb.save_battery_size() as usize
+    }
+
+    /// The cartridge's battery save: its RAM, then its clock if it has one, in
+    /// the layout that SameBoy and other emulators read. Empty if it keeps
+    /// nothing.
+    pub fn save_battery(&self) -> Vec<u8> {
+        let mut save = vec![0; self.battery_size()];
+        self.gb.save_battery_to_buffer(&mut save);
+        save
+    }
+
+    /// Loads a battery save into the cartridge. A save that is too short fills
+    /// what it has; a clock that is missing starts again, and tells the game so.
+    pub fn load_battery(&mut self, save: &[u8]) {
+        self.gb.load_battery_from_buffer(save);
+    }
+
+    /// Whether the game has written to its battery RAM since
+    /// [`GameBoy::clear_battery_dirty`].
+    pub fn battery_dirty(&self) -> bool {
+        self.gb.get_battery_dirty()
+    }
+
+    /// Forgets the writes that [`GameBoy::battery_dirty`] tells of, after the
+    /// save has been kept.
+    pub fn clear_battery_dirty(&mut self) {
+        self.gb.clear_battery_dirty();
+    }
 }
 
 #[cfg(test)]
@@ -38,7 +379,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn two_consoles_are_turned_on_alike_by_default() {
-        assert_eq!(PowerOn::default(), PowerOn { ram_fill: 0, seed: 0 });
+    fn monochrome_boot_roms_are_256_bytes_and_colour_ones_2304() {
+        assert_eq!(Model::DmgB.boot_rom_size(), 256);
+        assert_eq!(Model::Mgb.boot_rom_size(), 256);
+        assert_eq!(Model::Cgb0.boot_rom_size(), 2304);
+        assert_eq!(Model::CgbE.boot_rom_size(), 2304);
+        assert_eq!(Model::GbpA.boot_rom_size(), 2304);
+    }
+
+    #[test]
+    fn a_boot_rom_of_the_wrong_size_is_refused() {
+        let refused = GameBoy::new(Model::CgbE, &[0; 256], 0).err();
+        assert_eq!(
+            refused,
+            Some(Error::BootRomSize { model: Model::CgbE, expected: 2304, given: 256 })
+        );
+    }
+
+    #[test]
+    fn every_public_model_is_its_sameboy_model() {
+        let models = [
+            Model::DmgB,
+            Model::Mgb,
+            Model::Cgb0,
+            Model::CgbA,
+            Model::CgbB,
+            Model::CgbC,
+            Model::CgbD,
+            Model::CgbE,
+            Model::AgbA,
+            Model::GbpA,
+        ];
+        for model in models {
+            assert_eq!(model.is_color(), model.internal() >= model::Model::Cgb0);
+            assert_eq!(format!("{model:?}"), format!("{:?}", model.internal()));
+        }
+    }
+
+    #[test]
+    fn a_custom_palette_keeps_its_colours_in_order() {
+        let palette =
+            DmgPalette::Custom([[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12], [13, 14, 15]]);
+        let colors = palette.internal().colors;
+        assert_eq!(colors[0], Color { r: 1, g: 2, b: 3 });
+        assert_eq!(colors[4], Color { r: 13, g: 14, b: 15 });
     }
 }
