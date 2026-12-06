@@ -311,3 +311,15 @@ The core reads no clock, random source, file or environment variable.
   programs whose license allows it in git.
 - `cargo build -p gbemu-core` and `cargo clippy -p gbemu-core --all-targets --
   -D warnings` pass when you are done, and `cargo fmt` has been run.
+
+## Decisions made while porting
+
+- **C's `rand()`** (apu.c `interference`, the optional interference noise) is
+  the C standard's example `rand` (`RAND_MAX` 32767) in `apu.rs`, on
+  `apu_output.rand_seed`, which starts at 0. It is not `GB_random`, so turning
+  the interference on does not change the console's other random numbers.
+- **Signed values in unsigned arithmetic.** Where C's usual arithmetic
+  conversions make a signed value unsigned and that changes the result, the port
+  does the same: `band_limited_read` multiplies the `int32_t` level by the
+  `uint32_t` multiplier as `u32` (so a negative level is rounded down, not toward
+  zero), and an offset of cycles that C computes as `unsigned` wraps.
