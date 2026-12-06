@@ -1519,7 +1519,44 @@ impl Gb {
     /// - 114: `skip_slow_mode_3`
     /// - 115, 116: the condition and increment of "Lines 144 - 152"
     /// - 117: "Lines 153"
-    pub(crate) fn display_run(&mut self, mut cycles: u32, mut force: bool) {
+    ///
+    /// Most calls only add their cycles: the PPU is asleep for longer than they
+    /// last, and nothing at the start of `GB_display_run` applies. Those are done
+    /// here, in a small function that the callers inline, and the rest in
+    /// [`Gb::display_run_full`]. The checks are those of `display_run_full`, in the
+    /// same order: no WY check is scheduled (so the first `if` changes nothing), the
+    /// line does not end within the cycles, no delayed hblank interrupt is pending,
+    /// the console is not stopped, and the state machine's `GB_STATE_MACHINE` would
+    /// return.
+    #[inline(always)]
+    pub(crate) fn display_run(&mut self, cycles: u32, force: bool) {
+        if self.wy_check_scheduled
+            || ((self.io_registers[IO_LCDC as usize] & LCDC_ENABLE) != 0
+                && ((self.cycles_for_line as u32 * 2)
+                    .wrapping_add(cycles)
+                    .wrapping_add(self.display_cycles as u32) as i32)
+                    > (LINE_LENGTH * 2) as i32)
+            || self.delayed_glitch_hblank_interrupt
+            || self.stopped
+            || self.display_cycles.wrapping_add(cycles as i32) > 0
+        {
+            self.display_run_full(cycles, force);
+            return;
+        }
+        self.cycles_since_vblank_callback =
+            self.cycles_since_vblank_callback.wrapping_add(cycles / 2);
+        self.frame_parity_ticks = self.frame_parity_ticks.wrapping_add(cycles);
+        self.wy_check_modulo = self.wy_check_modulo.wrapping_add(cycles as u8);
+        if cycles < self.frame_repeat_countdown {
+            self.frame_repeat_countdown -= cycles;
+        } else {
+            self.frame_repeat_countdown = 0;
+        }
+        self.display_cycles = self.display_cycles.wrapping_add(cycles as i32);
+    }
+
+    /// `GB_display_run`, all of it: see [`Gb::display_run`].
+    fn display_run_full(&mut self, mut cycles: u32, mut force: bool) {
         if self.wy_triggered {
             self.wy_check_scheduled = false;
         } else if self.wy_check_scheduled {
