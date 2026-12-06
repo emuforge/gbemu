@@ -1,22 +1,26 @@
 # Roadmap
 
-Where gbemu is going. `docs/status.md` says where it is.
+Where gbemu is going, in order. `docs/status.md` says where it is.
 
-1. **The base**: survey, license and attribution, built and traced as the
-   reference.
-2. **The CPU**, against traces and test programs.
-3. **Memory, cartridges, video, sound and input**, behind the interface for
-   cores, until the shortest movie syncs.
-4. **Movies**: more of them in sync at each step. The number of those, and of
-   frames in sync, is the measure.
-5. **One binary**, with the modes from forge: standalone, `--core` and the C API,
-   then libretro, in forge's standard wrapping. The rest of the base, with button
-   mapping (`docs/features.md`).
-6. **The lab and the first results.**
-7. **Speed** on modest hardware: the core, measured on movies that stay in sync,
-   and each mode in use, from the core to the screen. One command measures the
-   standard build against the standard in this repository.
-8. **More platforms.**
+1. **More of the comparison with the base:** SameBoy and gbemu already draw the same pictures in 16
+   games. Next are the sound, memory frame by frame, cartridges with a clock, and the whole library
+   ([how](https://github.com/emuforge/harness/blob/main/guides/playbooks/compare-with-base.md)).
+2. **The rest of the Color's hand-off,** from watching the console's own boot program: DIV, LY and
+   STAT, so that `boot_div-cgbABCDE` passes ([the boot programs](docs/hw/boot.md#not-matched-yet)).
+3. **The first full sweep, and its results,** once an owner says so: the lab runs every game in its
+   list, and the results go to the compatibility database.
+4. **The app tested as a player sees it,** the C API, and `--core` and the libretro core tried in
+   front ends.
+5. **What a front end gives the console:** rumble to the gamepad, a picture for the Pocket Camera, a
+   tilt for the MBC7, and a cartridge's clock moved on to the host's time, through emuforge's
+   interface for cores.
+6. **Movies as tests:** tool-assisted movies of Game Boy and Color games, played back in the lab,
+   and games run to their end ([movies](https://github.com/emuforge/harness/blob/main/guides/movies.md)).
+7. **The link cable,** with another console and the Game Boy Printer, and infrared between two
+   consoles.
+8. **A speed standard,** measured automatically with limits, and the app measured in use, from the
+   core to the screen. More speed where it is still spent: lines that a game reads STAT or LY in, drawn
+   dot by dot ([Performance](docs/performance.md#looking-for-more)).
 
 It is complete when it keeps all of
 [the commandments](https://github.com/emuforge/harness/blob/main/guides/commandments.md).

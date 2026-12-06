@@ -1,15 +1,26 @@
-# gbemu
+<p align="center">
+  <img src="assets/logo/gbemu-text.svg" alt="gbemu" width="420">
+</p>
 
-A Game Boy / Game Boy Color emulator core in Rust, part of [emuforge](https://emuforge.org).
+A Game Boy and Game Boy Color emulator core in Rust, part of [emuforge](https://emuforge.org),
+ported from [SameBoy](https://github.com/LIJI32/SameBoy). **It needs no file but the game:** the
+program that the console runs before the game is gbemu's own.
 
-It has only just been started: `docs/status.md` says what works.
+It is new: `docs/status.md` says what works, and `ROADMAP.md` what comes next.
 
 - **Documentation:** <https://emuforge.org/emulators/gbemu/docs/>
 - **What games do on it:** <https://emuforge.org/emulators/gbemu/compatibility/>
 - **To help,** with an agent or without, start from the
   [harness](https://github.com/emuforge/harness).
 
-gbemu builds on the work of others, which `ATTRIBUTION.md` credits. You need your
+```
+cargo build --release -p gbemu
+target/release/gbemu GAME.zip
+```
+
+gbemu builds on the work of others, which `ATTRIBUTION.md` credits: above all SameBoy, by Lior
+Halphon and its contributors. Please report gbemu's problems here, and not to them. You need your
 own games. None are here, and please do not ask for any.
 
-MPL-2.0 (`COPYING`).
+MPL-2.0 AND MIT: the whole is MPL-2.0 (`COPYING`), and the files ported from SameBoy keep its MIT
+notice (`ATTRIBUTION.md`).
