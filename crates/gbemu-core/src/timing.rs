@@ -11,6 +11,7 @@
 // Ported from SameBoy (https://github.com/LIJI32/SameBoy) v1.0.5, Core/timing.c. Copyright (c) 2015-2026 Lior Halphon, MIT (Expat) license; see ATTRIBUTION.md.
 
 use crate::gb::*;
+use crate::mbc::MbcType;
 use crate::model::Model;
 
 // The values of `Gb::tima_reload_state`.
@@ -68,78 +69,506 @@ macro_rules! gb_batchpoint {
 }
 pub(crate) use gb_batchpoint;
 
+/// `TAC_TRIGGER_BITS`: the bit of the DIV counter whose falling edge increases
+/// TIMA, for each clock select of TAC.
+const TAC_TRIGGER_BITS: [u16; 4] = [512, 8, 32, 128];
+
+/// `IR_DECAY`.
+const IR_DECAY: i32 = 23000;
+/// `IR_NOISE`.
+const IR_NOISE: i32 = 2048;
+/// `IR_WARMUP`.
+const IR_WARMUP: i32 = 32000;
+/// `IR_DECAY_MAX`.
+const IR_DECAY_MAX: i32 = IR_DECAY + IR_NOISE + IR_DECAY;
+/// `IR_WARMUP_MAX`.
+const IR_WARMUP_MAX: i32 = IR_WARMUP + IR_NOISE;
+
 // timing.c
 impl Gb {
+    /// `GB_timing_sync_turbo` without timekeeping: never skips a frame.
     pub(crate) fn timing_sync_turbo(&mut self) -> bool {
-        todo!("port timing.c: GB_timing_sync_turbo (the GB_DISABLE_TIMEKEEPING version)")
+        false
     }
 
+    /// `GB_timing_sync` without timekeeping: the core never waits, it only starts
+    /// counting again.
     pub(crate) fn timing_sync(&mut self) {
-        todo!(
-            "port timing.c: GB_timing_sync (the GB_DISABLE_TIMEKEEPING version; Left out: the input hint callback)"
-        )
+        // Left out: the debugger's backstep.
+        if self.cycles_since_last_sync < (LCDC_PERIOD / 3) as u64 {
+            return;
+        }
+        self.cycles_since_last_sync = 0;
+
+        self.cycles_since_last_sync = 0;
+        // Left out: the input hint callback.
     }
 
+    /// `ir_noise`.
     fn ir_noise(&mut self) -> u16 {
-        todo!("port timing.c: ir_noise")
+        let mut noise: u16 = ((9 + self.div_counter as i32).wrapping_mul(127)
+            ^ self.display_cycles.wrapping_mul(137)) as u16;
+        noise >>= 3;
+        noise %= IR_NOISE as u16;
+        noise
     }
 
+    /// `ir_run`.
     fn ir_run(&mut self, cycles: u32) {
-        todo!("port timing.c: ir_run")
+        /* TODO: the way this thing works makes the CGB IR port behave inaccurately when used together with HUC1/3 IR ports*/
+        if (self.model > Model::CgbE || !self.cgb_mode)
+            && self.cartridge_type.mbc_type != MbcType::Huc1
+            && self.cartridge_type.mbc_type != MbcType::Huc3
+        {
+            return;
+        }
+        let is_sensing = (self.io_registers[IO_RP as usize] & 0xC0) == 0xC0
+            || (self.cartridge_type.mbc_type == MbcType::Huc1 && self.huc1.ir_mode)
+            || (self.cartridge_type.mbc_type == MbcType::Huc3 && self.huc3.mode == 0xE);
+
+        let mut input =
+            self.infrared_input || self.cart_ir || (self.io_registers[IO_RP as usize] & 1) != 0;
+        if is_sensing {
+            self.ir_warmup = self.ir_warmup.wrapping_add(cycles as i32);
+            if self.ir_warmup > IR_WARMUP_MAX {
+                self.ir_warmup = IR_WARMUP_MAX;
+            }
+        } else {
+            self.ir_warmup = self.ir_warmup.wrapping_sub(cycles as i32);
+            if self.ir_warmup < 0 {
+                self.ir_warmup = 0;
+            }
+            input = false;
+        }
+
+        if self.ir_warmup < IR_WARMUP {
+            input = false; // Not ready to sense yet
+        } else if self.ir_warmup != IR_WARMUP_MAX {
+            input &= (self.ir_noise() as i32) < self.ir_warmup - IR_WARMUP;
+        }
+
+        if input {
+            self.ir_decay = self.ir_decay.wrapping_add(cycles as i32);
+            if self.ir_decay > IR_DECAY_MAX {
+                self.ir_decay = IR_DECAY_MAX;
+            }
+        } else {
+            self.ir_decay = self.ir_decay.wrapping_sub(cycles as i32);
+            if self.ir_decay < 0 {
+                self.ir_decay = 0;
+            }
+        }
+
+        if self.ir_decay >= IR_DECAY && self.ir_decay < IR_DECAY + IR_NOISE {
+            input &= (self.ir_noise() as i32) > self.ir_decay - IR_DECAY;
+        } else if self.ir_decay >= IR_DECAY + IR_NOISE {
+            input = false;
+        }
+
+        self.effective_ir_input = input;
     }
 
+    /// `advance_tima_state_machine`: after TIMA overflows it reads 0 for 4 cycles,
+    /// then is reloaded from TMA and requests the timer interrupt.
     fn advance_tima_state_machine(&mut self) {
-        todo!("port timing.c: advance_tima_state_machine")
+        if self.tima_reload_state == TIMA_RELOADED {
+            self.tima_reload_state = TIMA_RUNNING;
+        } else if self.tima_reload_state == TIMA_RELOADING {
+            self.io_registers[IO_IF as usize] |= 4;
+            self.tima_reload_state = TIMA_RELOADED;
+        }
     }
 
+    /// `increase_tima`.
     fn increase_tima(&mut self) {
-        todo!("port timing.c: increase_tima")
+        self.io_registers[IO_TIMA as usize] = self.io_registers[IO_TIMA as usize].wrapping_add(1);
+        if self.io_registers[IO_TIMA as usize] == 0 {
+            self.io_registers[IO_TIMA as usize] = self.io_registers[IO_TMA as usize];
+            self.tima_reload_state = TIMA_RELOADING;
+        }
     }
 
+    /// `GB_serial_master_edge`. No link partner is connected: SameBoy's path
+    /// without the serial callbacks, where a 1 is shifted in.
     pub(crate) fn serial_master_edge(&mut self) {
-        todo!(
-            "port timing.c: GB_serial_master_edge (no link partner: take the branches without the serial callbacks)"
-        )
+        self.serial_master_clock ^= true;
+
+        if !self.serial_master_clock && (self.io_registers[IO_SC as usize] & 0x81) == 0x81 {
+            self.serial_count = self.serial_count.wrapping_add(1);
+            if self.serial_count == 8 {
+                self.serial_count = 0;
+                self.io_registers[IO_SC as usize] &= !0x80;
+                self.io_registers[IO_IF as usize] |= 8;
+            }
+
+            self.io_registers[IO_SB as usize] <<= 1;
+
+            // Left out: the bit end callback.
+            self.io_registers[IO_SB as usize] |= 1;
+
+            // Left out: the bit start callback, called while there are more bits
+            // to send.
+        }
     }
 
+    /// `GB_set_internal_div_counter`.
     pub(crate) fn set_internal_div_counter(&mut self, value: u16) {
-        todo!("port timing.c: GB_set_internal_div_counter")
+        /* TIMA increases when a specific high-bit becomes a low-bit. */
+        let triggers = self.div_counter & !value;
+        if (self.io_registers[IO_TAC as usize] & 4) != 0
+            && (triggers & TAC_TRIGGER_BITS[(self.io_registers[IO_TAC as usize] & 3) as usize]) != 0
+        {
+            self.increase_tima();
+        }
+
+        if triggers & self.serial_mask as u16 != 0 {
+            self.serial_master_edge();
+        }
+
+        /* TODO: Can switching to double speed mode trigger an event? */
+        let apu_bit: u16 = if self.cgb_double_speed { 0x2000 } else { 0x1000 };
+        if triggers & apu_bit != 0 {
+            self.apu_div_event();
+        } else {
+            let secondary_triggers = !self.div_counter & value;
+            if secondary_triggers & apu_bit != 0 {
+                self.apu_div_secondary_event();
+            }
+        }
+        self.div_counter = value;
     }
 
+    /// `timers_run`: the DIV state machine, which steps DIV and TIMA and clocks
+    /// the APU.
     fn timers_run(&mut self, cycles: u8) {
-        todo!("port timing.c: timers_run")
+        if self.stopped {
+            if self.is_cgb() {
+                self.apu.apu_cycles =
+                    self.apu.apu_cycles.wrapping_add(1 << (!self.cgb_double_speed) as u32);
+            }
+            self.apu_output.sample_cycles = self.apu_output.sample_cycles.wrapping_add(
+                (self.apu_output.sample_rate << (!self.cgb_double_speed) as u32) << 1,
+            );
+            return;
+        }
+
+        gb_state_machine!(self.div_cycles, cycles);
+        let mut label: u16 = match self.div_state {
+            1 | 2 => self.div_state as u16,
+            _ => 0,
+        };
+        loop {
+            match label {
+                0 => gb_sleep!(self.div_cycles, self.div_state, 1, label, 1, 3),
+                // Label 1, and the head of `while (true)` (arm 100).
+                1 | 100 => {
+                    self.advance_tima_state_machine();
+                    self.set_internal_div_counter(self.div_counter.wrapping_add(4));
+                    self.apu.apu_cycles =
+                        self.apu.apu_cycles.wrapping_add(1 << (!self.cgb_double_speed) as u32);
+                    self.apu_output.sample_cycles = self.apu_output.sample_cycles.wrapping_add(
+                        (self.apu_output.sample_rate << (!self.cgb_double_speed) as u32) << 1,
+                    );
+                    gb_sleep!(self.div_cycles, self.div_state, 1, label, 2, 4);
+                }
+                2 => {
+                    if self.apu.pending_envelope_tick {
+                        self.apu_delayed_envelope_tick();
+                    }
+                    label = 100;
+                    continue;
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 
+    /// `GB_set_rtc_multiplier`: speed multiplier for the RTC, mostly for TAS
+    /// syncing.
     pub(crate) fn set_rtc_multiplier(&mut self, multiplier: f64) {
-        todo!("port timing.c: GB_set_rtc_multiplier")
+        if multiplier == 1.0 {
+            self.rtc_second_length = 0;
+            return;
+        }
+
+        self.rtc_second_length =
+            (self.get_unmultiplied_clock_rate() as f64 * 2.0 * multiplier) as u32;
     }
 
+    /// `GB_rtc_set_time`: advances the cartridge's clock to `current_time`, in
+    /// the seconds of `last_rtc_second`.
     pub(crate) fn rtc_set_time(&mut self, current_time: u64) {
-        todo!("port timing.c: GB_rtc_set_time")
+        if self.cartridge_type.mbc_type == MbcType::Huc3 {
+            while self.last_rtc_second / 60 < current_time / 60 {
+                self.last_rtc_second = self.last_rtc_second.wrapping_add(60);
+                self.huc3.minutes = self.huc3.minutes.wrapping_add(1);
+                if self.huc3.minutes == 60 * 24 {
+                    self.huc3.days = self.huc3.days.wrapping_add(1);
+                    self.huc3.minutes = 0;
+                }
+            }
+            return;
+        }
+
+        let running = if self.cartridge_type.mbc_type == MbcType::Tpp1 {
+            self.tpp1_mr4 & 0x4 != 0
+        } else {
+            (self.rtc_real.data[RTC_HIGH] & 0x40) == 0
+        };
+
+        if !running {
+            return;
+        }
+
+        while self.last_rtc_second.wrapping_add(60 * 60 * 24) < current_time {
+            self.last_rtc_second = self.last_rtc_second.wrapping_add(60 * 60 * 24);
+            if self.cartridge_type.mbc_type == MbcType::Tpp1 {
+                // `++weekday`, of 3 bits.
+                let weekday = self.rtc_real.tpp1_weekday().wrapping_add(1) & 7;
+                self.rtc_real.set_tpp1_weekday(weekday);
+                if weekday == 7 {
+                    self.rtc_real.set_tpp1_weekday(0);
+                    self.rtc_real.data[RTC_DAYS] = self.rtc_real.data[RTC_DAYS].wrapping_add(1);
+                    if self.rtc_real.data[RTC_DAYS] == 0 {
+                        self.tpp1_mr4 |= 8; /* Overflow bit */
+                    }
+                }
+            } else {
+                self.rtc_real.data[RTC_DAYS] = self.rtc_real.data[RTC_DAYS].wrapping_add(1);
+                if self.rtc_real.data[RTC_DAYS] == 0 {
+                    if self.rtc_real.data[RTC_HIGH] & 1 != 0 {
+                        /* Bit 8 of days*/
+                        self.rtc_real.data[RTC_HIGH] |= 0x80; /* Overflow bit */
+                    }
+
+                    self.rtc_real.data[RTC_HIGH] ^= 1;
+                }
+            }
+        }
+
+        while self.last_rtc_second < current_time {
+            self.last_rtc_second += 1;
+            self.rtc_real.data[RTC_SECONDS] = self.rtc_real.data[RTC_SECONDS].wrapping_add(1);
+            if self.rtc_real.data[RTC_SECONDS] != 60 {
+                continue;
+            }
+            self.rtc_real.data[RTC_SECONDS] = 0;
+
+            self.rtc_real.data[RTC_MINUTES] = self.rtc_real.data[RTC_MINUTES].wrapping_add(1);
+            if self.rtc_real.data[RTC_MINUTES] != 60 {
+                continue;
+            }
+            self.rtc_real.data[RTC_MINUTES] = 0;
+
+            if self.cartridge_type.mbc_type == MbcType::Tpp1 {
+                // `++hours`, of 5 bits, and `++weekday`, of 3.
+                let hours = self.rtc_real.tpp1_hours().wrapping_add(1) & 0x1F;
+                self.rtc_real.set_tpp1_hours(hours);
+                if hours != 24 {
+                    continue;
+                }
+                self.rtc_real.set_tpp1_hours(0);
+                let weekday = self.rtc_real.tpp1_weekday().wrapping_add(1) & 7;
+                self.rtc_real.set_tpp1_weekday(weekday);
+                if weekday != 7 {
+                    continue;
+                }
+                self.rtc_real.set_tpp1_weekday(0);
+                self.rtc_real.data[RTC_DAYS] = self.rtc_real.data[RTC_DAYS].wrapping_add(1);
+                if self.rtc_real.data[RTC_DAYS] == 0 {
+                    self.tpp1_mr4 |= 8; /* Overflow bit */
+                }
+            } else {
+                self.rtc_real.data[RTC_HOURS] = self.rtc_real.data[RTC_HOURS].wrapping_add(1);
+                if self.rtc_real.data[RTC_HOURS] != 24 {
+                    continue;
+                }
+                self.rtc_real.data[RTC_HOURS] = 0;
+
+                self.rtc_real.data[RTC_DAYS] = self.rtc_real.data[RTC_DAYS].wrapping_add(1);
+                if self.rtc_real.data[RTC_DAYS] != 0 {
+                    continue;
+                }
+
+                if self.rtc_real.data[RTC_HIGH] & 1 != 0 {
+                    /* Bit 8 of days*/
+                    self.rtc_real.data[RTC_HIGH] |= 0x80; /* Overflow bit */
+                }
+
+                self.rtc_real.data[RTC_HIGH] ^= 1;
+            }
+        }
     }
 
+    /// `rtc_run` in `GB_RTC_MODE_ACCURATE`, the only mode: a second passes every
+    /// `rtc_second_length` 8 MHz cycles of emulated time.
     fn rtc_run(&mut self, cycles: u8) {
-        todo!("port timing.c: rtc_run (GB_RTC_MODE_ACCURATE only)")
+        if self.cartridge_type.mbc_type != MbcType::Huc3 && !self.cartridge_type.has_rtc {
+            return;
+        }
+        self.rtc_cycles = self.rtc_cycles.wrapping_add(cycles as u32);
+        let rtc_second_length = if self.rtc_second_length != 0 {
+            self.rtc_second_length
+        } else {
+            self.get_unmultiplied_clock_rate().wrapping_mul(2)
+        };
+
+        // Left out: GB_RTC_MODE_SYNC_TO_HOST, which reads the host's clock.
+        if self.cartridge_type.mbc_type != MbcType::Huc3
+            && (self.rtc_real.data[RTC_HIGH] & 0x40) != 0
+        {
+            self.rtc_cycles = self.rtc_cycles.wrapping_sub(cycles as u32);
+            return;
+        }
+        if self.rtc_cycles < rtc_second_length {
+            return;
+        }
+        self.rtc_cycles -= rtc_second_length;
+        let current_time = self.last_rtc_second.wrapping_add(1);
+
+        self.rtc_set_time(current_time);
     }
 
+    /// `camera_run`: counts down the time the camera takes to capture a picture.
     fn camera_run(&mut self, cycles: u8) {
-        todo!("port timing.c: camera_run")
+        /* Do we have a camera? */
+        if self.cartridge_type.mbc_type != MbcType::Camera {
+            return;
+        }
+
+        /* The camera mapper uses the PHI pin to clock itself */
+
+        /* PHI does not run in halt nor stop mode */
+        if self.halted || self.stopped {
+            return;
+        }
+
+        /* Only every other PHI is used (as the camera wants a 512KiHz clock) */
+        self.camera_alignment = self.camera_alignment.wrapping_add(cycles);
+
+        /* Is the camera processing an image? */
+        if self.camera_countdown == 0 {
+            return;
+        }
+
+        self.camera_countdown -= cycles as i32;
+        if self.camera_countdown <= 0 {
+            self.camera_countdown = 0;
+            self.camera_updated();
+        }
     }
 
-    pub(crate) fn advance_cycles(&mut self, cycles: u8) {
-        todo!(
-            "port timing.c: GB_advance_cycles (Left out: printer_run, debugger ticks, GB_apu_vgm_advance)"
-        )
+    /// `GB_advance_cycles`: runs every part of the console for `cycles` CPU
+    /// cycles (4 MHz units, or 8 MHz in double speed mode).
+    pub(crate) fn advance_cycles(&mut self, mut cycles: u8) {
+        if self.speed_switch_countdown != 0 {
+            if self.speed_switch_countdown == cycles {
+                self.cgb_double_speed ^= true;
+                self.speed_switch_countdown = 0;
+            } else if self.speed_switch_countdown > cycles {
+                self.speed_switch_countdown -= cycles;
+            } else {
+                let old_cycles = self.speed_switch_countdown;
+                cycles -= old_cycles;
+                self.speed_switch_countdown = 0;
+                self.advance_cycles(old_cycles);
+                self.cgb_double_speed ^= true;
+            }
+        }
+        self.apu.pcm_mask = [0xFF, 0xFF]; // Sort of hacky, but too many cross-component interactions to do it right
+        // Affected by speed boost
+        self.dma_cycles = cycles as u16;
+
+        self.timers_run(cycles);
+        self.camera_run(cycles);
+
+        if self.speed_switch_halt_countdown != 0 {
+            self.speed_switch_halt_countdown -= cycles as i32;
+            if self.speed_switch_halt_countdown <= 0 {
+                self.speed_switch_halt_countdown = 0;
+                self.halted = false;
+            }
+        }
+
+        // Left out: the debugger's ticks.
+
+        if self.speed_switch_freeze != 0 {
+            if self.speed_switch_freeze >= cycles {
+                self.speed_switch_freeze -= cycles;
+                return;
+            }
+            cycles -= self.speed_switch_freeze;
+            self.speed_switch_freeze = 0;
+        }
+
+        if !self.cgb_double_speed {
+            // `uint8_t` in C: the shift truncates.
+            cycles <<= 1;
+        }
+
+        // Left out: the printer, and the debugger's busy and idle counters.
+
+        // Not affected by speed boost
+        if self.io_registers[IO_LCDC as usize] & LCDC_ENABLE != 0 {
+            self.double_speed_alignment = self.double_speed_alignment.wrapping_add(cycles);
+        }
+        self.cycles_since_last_sync = self.cycles_since_last_sync.wrapping_add(cycles as u64);
+        self.cycles_since_run = self.cycles_since_run.wrapping_add(cycles as u32);
+        // Left out: GB_apu_vgm_advance.
+
+        self.rumble_on_cycles =
+            self.rumble_on_cycles.wrapping_add((self.rumble_strength & 3) as u32);
+        self.rumble_off_cycles =
+            self.rumble_off_cycles.wrapping_add(((self.rumble_strength & 3) ^ 3) as u32);
+
+        if self.data_bus_decay_countdown != 0 {
+            if self.data_bus_decay_countdown <= cycles as u32 {
+                self.data_bus_decay_countdown = 0;
+                self.data_bus = 0xFF;
+            } else {
+                self.data_bus_decay_countdown -= cycles as u32;
+            }
+        }
+
+        self.joypad_run(cycles as u32);
+        self.apu_run(false);
+        self.display_run(cycles as u32, false);
+        if !self.stopped {
+            // TODO: Verify what happens in STOP mode
+            self.dma_run();
+        }
+        self.ir_run(cycles as u32);
+        self.rtc_run(cycles);
     }
 
+    /// `GB_emulate_timer_glitch`.
+    ///
+    /// This glitch is based on the expected results of mooneye-gb rapid_toggle test.
+    /// This glitch happens because how TIMA is increased, see GB_set_internal_div_counter.
+    /// According to GiiBiiAdvance, GBC's behavior is different, but this was not tested or implemented.
     pub(crate) fn emulate_timer_glitch(&mut self, old_tac: u8, new_tac: u8) {
-        todo!("port timing.c: GB_emulate_timer_glitch")
+        /* Glitch only happens when old_tac is enabled. */
+        if old_tac & 4 == 0 {
+            return;
+        }
+
+        let old_clocks = TAC_TRIGGER_BITS[(old_tac & 3) as usize];
+        let new_clocks = TAC_TRIGGER_BITS[(new_tac & 3) as usize];
+
+        /* The bit used for overflow testing must have been 1 */
+        if self.div_counter & old_clocks != 0 {
+            /* And now either the timer must be disabled, or the new bit used for overflow testing be 0. */
+            if new_tac & 4 == 0 || self.div_counter & new_clocks == 0 {
+                self.increase_tima();
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::gb::Gb;
+    use super::*;
+    use crate::mbc::{CART_DEFS, TPP1_CART};
 
     /// A machine in SameBoy's form, with its C labels 1 and 2 and the loop head
     /// as the Rust-only arm 100:
@@ -183,5 +612,186 @@ mod tests {
         assert_eq!((count, gb.div_state, gb.div_cycles), (12, 1, -2));
         run(&mut gb, 1, &mut count);
         assert_eq!((count, gb.div_state, gb.div_cycles), (12, 1, -1));
+    }
+
+    /// A console as `memset` leaves it, with TAC, TIMA and TMA set.
+    fn with_timer(tac: u8, tima: u8, tma: u8) -> Gb {
+        let mut gb = Gb::zeroed();
+        gb.io_registers[IO_TAC as usize] = tac;
+        gb.io_registers[IO_TIMA as usize] = tima;
+        gb.io_registers[IO_TMA as usize] = tma;
+        gb
+    }
+
+    #[test]
+    fn tima_increases_when_the_selected_div_bit_falls() {
+        // TAC 5: enabled, DIV bit 3 (262144 Hz).
+        let mut gb = with_timer(5, 0x10, 0);
+        gb.set_internal_div_counter(8);
+        assert_eq!(gb.io_registers[IO_TIMA as usize], 0x10);
+        gb.set_internal_div_counter(16);
+        assert_eq!(gb.io_registers[IO_TIMA as usize], 0x11);
+    }
+
+    #[test]
+    fn a_disabled_timer_does_not_increase_tima() {
+        let mut gb = with_timer(1, 0x10, 0);
+        gb.set_internal_div_counter(8);
+        gb.set_internal_div_counter(16);
+        assert_eq!(gb.io_registers[IO_TIMA as usize], 0x10);
+    }
+
+    #[test]
+    fn tima_overflow_reloads_tma_and_interrupts_at_the_next_step() {
+        let mut gb = with_timer(5, 0xFF, 0x42);
+        gb.set_internal_div_counter(8);
+        gb.set_internal_div_counter(16);
+        assert_eq!(gb.io_registers[IO_TIMA as usize], 0x42);
+        assert_eq!(gb.tima_reload_state, TIMA_RELOADING);
+        assert_eq!(gb.io_registers[IO_IF as usize] & 4, 0);
+        gb.advance_tima_state_machine();
+        assert_eq!(gb.tima_reload_state, TIMA_RELOADED);
+        assert_eq!(gb.io_registers[IO_IF as usize] & 4, 4);
+        gb.advance_tima_state_machine();
+        assert_eq!(gb.tima_reload_state, TIMA_RUNNING);
+    }
+
+    #[test]
+    fn div_counts_4_every_4_cycles_after_3_cycles_from_reset() {
+        let mut gb = Gb::zeroed();
+        gb.timers_run(3);
+        assert_eq!((gb.div_counter, gb.div_state), (0, 1));
+        gb.timers_run(4);
+        assert_eq!((gb.div_counter, gb.div_state), (4, 2));
+        gb.timers_run(2);
+        assert_eq!(gb.div_counter, 8);
+        gb.timers_run(2);
+        assert_eq!(gb.div_counter, 8);
+        gb.timers_run(8);
+        assert_eq!(gb.div_counter, 16);
+        // The APU's 2 MHz clock ticks twice per step in single speed.
+        assert_eq!(gb.apu.apu_cycles, 8);
+    }
+
+    #[test]
+    fn a_stopped_console_does_not_count_div() {
+        let mut gb = Gb::zeroed();
+        gb.stopped = true;
+        gb.timers_run(16);
+        assert_eq!(gb.div_counter, 0);
+    }
+
+    #[test]
+    fn turning_the_timer_off_while_its_bit_is_set_increases_tima() {
+        let mut gb = with_timer(5, 0x10, 0);
+        gb.div_counter = 8;
+        gb.emulate_timer_glitch(5, 1);
+        assert_eq!(gb.io_registers[IO_TIMA as usize], 0x11);
+    }
+
+    #[test]
+    fn switching_to_a_clock_whose_bit_is_also_set_does_not_increase_tima() {
+        let mut gb = with_timer(5, 0x10, 0);
+        gb.div_counter = 8 | 32;
+        gb.emulate_timer_glitch(5, 6);
+        assert_eq!(gb.io_registers[IO_TIMA as usize], 0x10);
+    }
+
+    #[test]
+    fn the_internal_serial_clock_shifts_in_ones_and_interrupts_after_8_bits() {
+        let mut gb = Gb::zeroed();
+        gb.io_registers[IO_SC as usize] = 0x81;
+        gb.io_registers[IO_SB as usize] = 0x00;
+        for _ in 0..15 {
+            gb.serial_master_edge();
+        }
+        assert_eq!(gb.io_registers[IO_IF as usize] & 8, 0);
+        gb.serial_master_edge();
+        assert_eq!(gb.io_registers[IO_SB as usize], 0xFF);
+        assert_eq!(gb.io_registers[IO_SC as usize], 0x01);
+        assert_eq!(gb.io_registers[IO_IF as usize] & 8, 8);
+    }
+
+    #[test]
+    fn the_mbc3_clock_carries_into_the_ninth_day_bit_and_overflows() {
+        let mut gb = Gb::zeroed();
+        gb.cartridge_type = CART_DEFS[0x10];
+        gb.rtc_real.data = [59, 59, 23, 255, 1];
+        gb.last_rtc_second = RTC_EPOCH;
+        gb.rtc_set_time(RTC_EPOCH + 1);
+        assert_eq!(gb.rtc_real.data, [0, 0, 0, 0, 0x80]);
+        assert_eq!(gb.last_rtc_second, RTC_EPOCH + 1);
+    }
+
+    #[test]
+    fn a_halted_mbc3_clock_does_not_advance() {
+        let mut gb = Gb::zeroed();
+        gb.cartridge_type = CART_DEFS[0x10];
+        gb.rtc_real.data = [5, 0, 0, 0, 0x40];
+        gb.last_rtc_second = RTC_EPOCH;
+        gb.rtc_set_time(RTC_EPOCH + 100);
+        assert_eq!(gb.rtc_real.data[RTC_SECONDS], 5);
+        assert_eq!(gb.last_rtc_second, RTC_EPOCH);
+    }
+
+    #[test]
+    fn whole_days_are_added_before_the_seconds() {
+        let mut gb = Gb::zeroed();
+        gb.cartridge_type = CART_DEFS[0x10];
+        gb.last_rtc_second = RTC_EPOCH;
+        gb.rtc_set_time(RTC_EPOCH + 3 * 86400 + 61);
+        assert_eq!(gb.rtc_real.data, [1, 1, 0, 3, 0]);
+    }
+
+    #[test]
+    fn a_tpp1_week_rolls_over_after_its_seventh_day() {
+        let mut gb = Gb::zeroed();
+        gb.cartridge_type = TPP1_CART;
+        gb.tpp1_mr4 = 4;
+        gb.rtc_real.set_tpp1_weekday(6);
+        gb.rtc_real.data[RTC_DAYS] = 255;
+        gb.last_rtc_second = RTC_EPOCH;
+        gb.rtc_set_time(RTC_EPOCH + 86401);
+        assert_eq!(gb.rtc_real.tpp1_weekday(), 0);
+        assert_eq!(gb.rtc_real.data[RTC_DAYS], 0);
+        assert_eq!(gb.tpp1_mr4 & 8, 8);
+        assert_eq!(gb.rtc_real.data[RTC_SECONDS], 1);
+    }
+
+    #[test]
+    fn the_huc3_clock_counts_whole_minutes() {
+        let mut gb = Gb::zeroed();
+        gb.cartridge_type = CART_DEFS[0xFE];
+        gb.huc3.minutes = 60 * 24 - 1;
+        gb.last_rtc_second = RTC_EPOCH;
+        gb.rtc_set_time(RTC_EPOCH + 59);
+        assert_eq!(gb.huc3.minutes, 60 * 24 - 1);
+        gb.rtc_set_time(RTC_EPOCH + 60);
+        assert_eq!((gb.huc3.minutes, gb.huc3.days), (0, 1));
+    }
+
+    #[test]
+    fn the_accurate_rtc_ticks_once_per_second_of_emulated_time() {
+        let mut gb = Gb::zeroed();
+        gb.cartridge_type = CART_DEFS[0x10];
+        gb.unmultiplied_clock_rate = CPU_FREQUENCY;
+        gb.last_rtc_second = RTC_EPOCH;
+        // A second is CPU_FREQUENCY * 2 cycles of 8 MHz.
+        gb.rtc_cycles = CPU_FREQUENCY * 2 - 10;
+        gb.rtc_run(9);
+        assert_eq!(gb.rtc_real.data[RTC_SECONDS], 0);
+        gb.rtc_run(1);
+        assert_eq!(gb.rtc_real.data[RTC_SECONDS], 1);
+        assert_eq!((gb.rtc_cycles, gb.last_rtc_second), (0, RTC_EPOCH + 1));
+    }
+
+    #[test]
+    fn a_doubled_rtc_multiplier_makes_a_second_twice_as_long() {
+        let mut gb = Gb::zeroed();
+        gb.unmultiplied_clock_rate = CPU_FREQUENCY;
+        gb.set_rtc_multiplier(2.0);
+        assert_eq!(gb.rtc_second_length, CPU_FREQUENCY * 4);
+        gb.set_rtc_multiplier(1.0);
+        assert_eq!(gb.rtc_second_length, 0);
     }
 }
