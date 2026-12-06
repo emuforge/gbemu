@@ -13,6 +13,22 @@ use crate::gb::*;
 use crate::model::*;
 use crate::timing::{gb_batchpoint, gb_sleep, gb_state_machine};
 
+#[cfg(test)]
+thread_local! {
+    /// Set by tests to run the exact code in place of the display's shortcuts.
+    static EXACT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Whether the display may take its shortcuts: always, except in a test that
+/// compares them with the exact code.
+#[inline(always)]
+fn shortcuts() -> bool {
+    #[cfg(test)]
+    return !EXACT.with(|exact| exact.get());
+    #[cfg(not(test))]
+    true
+}
+
 /// `MODE2_LENGTH`: OAM search, in cycles.
 pub(crate) const MODE2_LENGTH: u32 = 80;
 /// `LINE_LENGTH`: one line, in cycles.
@@ -665,6 +681,26 @@ impl Gb {
             return;
         }
 
+        self.add_object_if_on_line(index);
+    }
+
+    /// `add_object_from_index` while no OAM DMA is active and the CPU does not
+    /// block the PPU's reads of OAM: then `oam_read` is `oam[addr]`, as the DMA's
+    /// destination (0xA1) is outside 1..=0xA0, and neither early return applies.
+    #[inline(always)]
+    fn add_object_from_index_unblocked(&mut self, index: u32) {
+        self.mode2_y_bus = self.oam[index as usize * 4];
+        self.mode2_x_bus = self.oam[index as usize * 4 + 1];
+        if self.n_visible_objs == 10 {
+            return;
+        }
+        self.add_object_if_on_line(index);
+    }
+
+    /// The end of `add_object_from_index`: adds the object whose Y and X are on
+    /// the buses to the visible ones when it is on the current line.
+    #[inline(always)]
+    fn add_object_if_on_line(&mut self, index: u32) {
         let height_16 = (self.io_registers[IO_LCDC as usize] & LCDC_OBJ_SIZE) != 0;
         let y = self.mode2_y_bus as i32 - 16;
         let current_line = self.current_line as i32;
@@ -1474,6 +1510,15 @@ impl Gb {
         0
     }
 
+    /// What the OAM search does at its 37th object.
+    #[inline(always)]
+    fn oam_search_at_37(&mut self) {
+        self.vram_read_blocked = !self.is_cgb();
+        self.vram_write_blocked = false;
+        self.cgb_palettes_blocked = false;
+        self.oam_write_blocked = self.is_cgb();
+    }
+
     /// `x_for_object_match`.
     fn x_for_object_match(&mut self) -> u8 {
         let ret = self.position_in_line.wrapping_add(8);
@@ -1859,6 +1904,42 @@ impl Gb {
                     label = 105;
                 }
                 105 => {
+                    if self.oam_search_index < 40
+                        && !self.is_dma_active()
+                        && !self.oam_ppu_blocked
+                        && shortcuts()
+                    {
+                        // The loop below as one loop, while nothing blocks the
+                        // PPU's reads of OAM. Only the display runs in this call,
+                        // and it sets neither the DMA nor oam_ppu_blocked.
+                        let cgb = self.is_cgb();
+                        loop {
+                            let index = self.oam_search_index as u32;
+                            if cgb {
+                                self.add_object_from_index_unblocked(index);
+                            }
+                            // GB_SLEEP(gb, display, 8, 2)
+                            self.display_cycles = self.display_cycles.wrapping_sub(4);
+                            if self.display_cycles <= 0 {
+                                self.display_state = 8;
+                                return;
+                            }
+                            if !cgb {
+                                self.add_object_from_index_unblocked(index);
+                                self.accessed_oam_row =
+                                    (self.oam_search_index & !1).wrapping_mul(4).wrapping_add(8);
+                            }
+                            if self.oam_search_index == 37 {
+                                self.oam_search_at_37();
+                            }
+                            self.oam_search_index = self.oam_search_index.wrapping_add(1);
+                            if self.oam_search_index >= 40 {
+                                break;
+                            }
+                        }
+                        label = 107;
+                        continue;
+                    }
                     if self.oam_search_index < 40 {
                         if self.is_cgb() {
                             self.add_object_from_index(self.oam_search_index as u32);
@@ -1875,10 +1956,7 @@ impl Gb {
                             (self.oam_search_index & !1).wrapping_mul(4).wrapping_add(8);
                     }
                     if self.oam_search_index == 37 {
-                        self.vram_read_blocked = !self.is_cgb();
-                        self.vram_write_blocked = false;
-                        self.cgb_palettes_blocked = false;
-                        self.oam_write_blocked = self.is_cgb();
+                        self.oam_search_at_37();
                     }
                     label = 106;
                 }
@@ -3133,5 +3211,102 @@ mod tests {
             display_run_matches_display_run_full(Model::CgbE, &crate::boot::CGB, 300_000);
         assert!(sleeping > 1000, "only {sleeping} checks while the PPU sleeps");
         assert!(waiting > 1000, "only {waiting} checks while it waits at a batch point");
+    }
+
+    /// A small random number generator for the tests.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) as u32
+        }
+    }
+
+    /// Puts random objects, tiles, maps and registers of the picture into `gb`, as
+    /// a game could have them: objects mostly near the lines and often crowded on
+    /// a few, the window mostly on
+    /// the screen, sometimes the STAT interrupts that end mode 3's batching.
+    fn scramble(gb: &mut Gb, rng: &mut Lcg) {
+        // Every other time, most objects near one line, so that lines have 10.
+        let band = if rng.next().is_multiple_of(2) { Some(rng.next() % 160) } else { None };
+        for (i, byte) in gb.oam.iter_mut().enumerate().take(0xA0) {
+            *byte = match (i % 4, band) {
+                (0, Some(band)) if !rng.next().is_multiple_of(4) => (band + rng.next() % 24) as u8,
+                (0, _) => (rng.next() % 180) as u8,
+                _ => rng.next() as u8,
+            };
+        }
+        for _ in 0..512 {
+            let i = rng.next() as usize % gb.vram.len();
+            gb.vram[i] = rng.next() as u8;
+        }
+        // Through the bus, as the LCD has to be on.
+        gb.write_memory(0xFF00 | IO_LCDC as u16, LCDC_ENABLE | rng.next() as u8);
+        for register in [IO_SCX, IO_SCY, IO_BGP, IO_OBP0, IO_OBP1] {
+            gb.io_registers[register as usize] = rng.next() as u8;
+        }
+        gb.io_registers[IO_WY as usize] = (rng.next() % 160) as u8;
+        gb.io_registers[IO_WX as usize] = (rng.next() % 176) as u8;
+        gb.io_registers[IO_STAT as usize] =
+            (gb.io_registers[IO_STAT as usize] & 7) | (rng.next() as u8 & 0x78);
+        gb.interrupt_enable = rng.next() as u8;
+    }
+
+    /// Runs the display of a console whose LCD is on, with a random picture that
+    /// changes every 600 steps, in steps of up to 32 cycles as the CPU gives them,
+    /// some forced. At every 7th step, and every step in the OAM search or at a
+    /// batch point, it runs the display from there twice, with its shortcuts and
+    /// with the exact code, in the same 8 calls, and compares the saved state and
+    /// the picture after each. Returns how many checks started in the OAM search
+    /// (states 5 and 8) and how many with objects on the line.
+    fn shortcuts_match_the_exact_code(model: Model, steps: u32, seed: u64) -> (u32, u32) {
+        let mut gb = Gb::init(model);
+        gb.reset();
+        let mut rng = Lcg(seed);
+        let (mut in_search, mut with_objects) = (0, 0);
+        for step in 0..steps {
+            if step % 600 == 0 {
+                scramble(&mut gb, &mut rng);
+            }
+            let searching = matches!(gb.display_state, 5 | 8);
+            if step % 7 == 0 || searching || gb.display_state == 3 {
+                in_search += searching as u32;
+                with_objects += (gb.n_visible_objs != 0) as u32;
+                let mut fast = gb.clone();
+                let mut exact = gb.clone();
+                for call in 0..8 {
+                    let cycles = rng.next() % 33;
+                    let force = rng.next().is_multiple_of(8);
+                    fast.display_run_full(cycles, force);
+                    EXACT.with(|e| e.set(true));
+                    exact.display_run_full(cycles, force);
+                    EXACT.with(|e| e.set(false));
+                    let (mut a, mut b) = (String::new(), String::new());
+                    fast.write_saved_fields(&mut a);
+                    exact.write_saved_fields(&mut b);
+                    assert!(a == b, "step {step}, call {call}: the saved state differs");
+                    assert!(
+                        fast.screen == exact.screen,
+                        "step {step}, call {call}: the picture differs"
+                    );
+                }
+            }
+            gb.display_run(rng.next() % 33, rng.next().is_multiple_of(8));
+        }
+        (in_search, with_objects)
+    }
+
+    #[test]
+    fn the_display_s_shortcuts_leave_what_the_exact_code_leaves_on_a_dmg() {
+        let (in_search, with_objects) = shortcuts_match_the_exact_code(Model::DmgB, 20_000, 1);
+        assert!(in_search > 1000, "only {in_search} checks in the OAM search");
+        assert!(with_objects > 1000, "only {with_objects} checks with objects");
+    }
+
+    #[test]
+    fn the_display_s_shortcuts_leave_what_the_exact_code_leaves_on_a_cgb() {
+        let (in_search, with_objects) = shortcuts_match_the_exact_code(Model::CgbE, 20_000, 2);
+        assert!(in_search > 1000, "only {in_search} checks in the OAM search");
+        assert!(with_objects > 1000, "only {with_objects} checks with objects");
     }
 }
