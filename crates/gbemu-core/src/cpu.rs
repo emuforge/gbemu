@@ -334,11 +334,12 @@ impl Gb {
         self.hdma_run()
     }
 
-    /// `halt_quiet_steps` (not in SameBoy); none with the flat memory.
+    /// `halt_quiet_steps` (not in SameBoy); none with the flat memory, nor in a
+    /// test that steps exactly.
     fn bus_halt_quiet_steps(&self) -> u32 {
         #[cfg(test)]
         {
-            if tests::flat_active() {
+            if tests::flat_active() || crate::timing::EXACT_HALT.get() {
                 return 0;
             }
         }
@@ -1744,24 +1745,12 @@ impl Gb {
             return;
         }
 
-        // Not in SameBoy: the halted steps in which nothing can happen, at once.
-        let quiet_steps = self.bus_halt_quiet_steps();
-        for _ in 0..quiet_steps {
-            // One halted step of the code below, where no interrupt is pending.
-            if (self.interrupt_enable & 0x10) != 0 {
-                self.bus_timing_sync();
-            }
-            if self.is_cgb() {
-                self.bus_advance_cycles(4);
-            } else {
-                self.bus_advance_cycles(2);
-                self.bus_advance_cycles(2);
-            }
-            // What `run` does after each step.
-            if self.io_registers[IO_IF as usize] & 0x10 == 0
-                && (self.io_registers[IO_JOYP as usize] & 0x30) != 0x30
-            {
-                self.joyp_accessed = true;
+        // Not in SameBoy: the halted steps in which nothing can happen, at once,
+        // and then the step in which something may, below.
+        if self.halted {
+            let quiet_steps = self.bus_halt_quiet_steps();
+            if quiet_steps != 0 {
+                self.advance_halted_quietly(quiet_steps);
             }
         }
 
