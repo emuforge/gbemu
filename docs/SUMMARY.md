@@ -9,6 +9,7 @@
 # Design
 
 - [Architecture](architecture.md)
+- [Performance](performance.md)
 
 # Hardware and formats
 
