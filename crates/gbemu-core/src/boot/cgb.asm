@@ -150,7 +150,7 @@ ScreenOn:
     ld a, $30
     ldh [rJOYP], a
     screen_on
-    wait_frames
+    wait_frames 45
     wait_line 144
     wait_line 153
     pop af

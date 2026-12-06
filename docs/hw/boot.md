@@ -36,7 +36,10 @@ screen (the original takes over two), which is the time that the sound needs (be
   reads `$F1` and PCM12 `$00` at the hand-off, as on the console. Writing NR12 while the
   channel runs would be quicker, but changes the volume differently on each model.
 - **Monochrome Game Boy.** The hand-off is timed from line 57 of a frame after a VBlank, when
-  DIV is cleared: DIV, LY, STAT and IF read as on the console at `$0100`.
+  DIV is cleared: the divider's counter, the screen's line and its place in the line, and the
+  sound's frame sequencer step are the original's, in all 1,730 retail games of No-Intro's Game Boy
+  set (watched as below). F has Z, C when the header's checksum byte is not 0, and H when its low
+  four bits are not 0: in the 1,730 games, where H was set whenever the byte was not 0 before.
 - **Color, with a game for the Color.** The header's byte at `$0143` goes to KEY0, and the
   background's palettes are all white.
 - **Color, with a game for the monochrome models.** KEY0 = `$04` (the compatibility mode),
