@@ -19,6 +19,7 @@
 #![allow(clippy::too_many_arguments)]
 
 mod apu;
+pub mod boot;
 mod camera;
 mod cpu;
 mod display;
