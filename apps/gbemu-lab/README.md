@@ -40,8 +40,9 @@ article put first ("The Legend of Zelda").
   Paperboy).
 - Not there: prototypes, betas, demos, samples, kiosk and debug cartridges, unlicensed, aftermarket
   and pirate games, later re-releases (collections, Switch and 3DS Virtual Console releases, Limited
-  Run Games and other later publishers), programs (the Nintendo Power menu, a test cartridge,
-  organizers, translators, the Mobile Adapter's set-up, a fishing sonar) and bad dumps.
+  Run Games and other later publishers), programs (the Nintendo Power menu, test cartridges,
+  organizers, translators, the Mobile Adapter's set-up, a fishing sonar, a cheat cartridge) and
+  bad dumps.
 - A title has one line for each release. Files with the same data are one release.
 - An id has at most 64 letters, and with its release fewer than 90, as forge's list asks: a longer
   title's id ends at the last whole word that fits.

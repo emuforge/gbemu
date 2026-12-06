@@ -37,10 +37,11 @@ OUT = re.compile(
     r"|november|december), \d{4})$",
     re.I,
 )
-# Titles that are programs and not games: the Nintendo Power menu, a test cartridge, organizers,
-# translators, the Mobile Adapter's set-up and a fishing sonar.
+# Titles that are programs and not games: the Nintendo Power menu, test cartridges, organizers,
+# translators, the Mobile Adapter's set-up, a fishing sonar and a cheat cartridge.
 NOT_GAMES = re.compile(
     r"^(GB Memory Multi Menu|GB-Memory Multi Menu|Game Boy Aging Cartridge|InfoGenius .*"
+    r"|Game Boy Controller Kensa Cartridge|Action Replay Pro"
     r"|Mary-Kate and Ashley - Pocket Planner|Mobile Trainer|Pocket Sonar)$",
     re.I,
 )
