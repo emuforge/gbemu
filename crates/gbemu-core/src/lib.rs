@@ -373,6 +373,23 @@ impl GameBoy {
     pub fn clear_battery_dirty(&mut self) {
         self.gb.clear_battery_dirty();
     }
+
+    /// A hash of the console's memory: work RAM, high RAM, video RAM, OAM and the
+    /// cartridge's RAM. For tools that compare two builds frame by frame.
+    pub fn memory_hash(&self) -> u64 {
+        let gb = &self.gb;
+        [&gb.ram[..], &gb.hram[..], &gb.vram[..], &gb.oam[..], &gb.mbc_ram[..]]
+            .iter()
+            .fold(FNV_START, |hash, part| fnv(hash, part))
+    }
+
+    /// A hash of all that a savestate would keep: every field of SameBoy's saved
+    /// sections. Slow, and only for tools that compare two builds frame by frame.
+    pub fn state_hash(&self) -> u64 {
+        let mut text = String::new();
+        self.gb.write_saved_fields(&mut text);
+        fnv(FNV_START, text.as_bytes())
+    }
 }
 
 #[cfg(test)]
@@ -425,4 +442,11 @@ mod tests {
         assert_eq!(colors[0], Color { r: 1, g: 2, b: 3 });
         assert_eq!(colors[4], Color { r: 13, g: 14, b: 15 });
     }
+}
+
+/// FNV-1a, for the hashes that tools compare.
+const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn fnv(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
 }

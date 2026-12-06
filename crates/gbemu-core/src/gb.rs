@@ -429,6 +429,18 @@ macro_rules! gb_struct {
                     $( Section::$section => { $( self.$field = $zero; )* } )*
                 }
             }
+
+            /// Writes every field of the sections that a savestate keeps
+            /// ([`SAVED_SECTIONS`]) as text, for a fingerprint that tells two
+            /// builds apart. Slow, and only for tools that compare builds.
+            pub(crate) fn write_saved_fields(&self, out: &mut String) {
+                use core::fmt::Write as _;
+                $(
+                    if SAVED_SECTIONS.contains(&Section::$section) {
+                        $( let _ = write!(out, "{:?};", self.$field); )*
+                    }
+                )*
+            }
         }
     };
 }
