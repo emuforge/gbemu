@@ -60,13 +60,24 @@ def slug(s):
     return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
 
 
+def fit(name, most=120):
+    """A name of at most `most` letters, as the database takes them: a longer one ends before the
+    last " + " or " - " that fits (a multicart's list of games), or else the last space."""
+    if len(name) <= most:
+        return name
+    cuts = [name[: most + 1].rsplit(sep, 1)[0] for sep in (" + ", " - ") if sep in name[: most + 1]]
+    if not cuts and " " in name[: most + 1]:
+        cuts = [name[: most + 1].rsplit(" ", 1)[0]]
+    return max(cuts, key=len).rstrip() if cuts else name[:most]
+
+
 def display(t):
     # "Legend of Zelda, The - Link's Awakening" -> "The Legend of Zelda - Link's Awakening"
     parts = t.split(" - ")
     m = re.match(r"^(.*), (The|A|An|Les|La|Le|Die|Der|Das|El|Il)$", parts[0])
     if m:
         parts[0] = f"{m.group(2)} {m.group(1)}"
-    return " - ".join(parts)
+    return fit(" - ".join(parts))
 
 
 def read(path, color):
