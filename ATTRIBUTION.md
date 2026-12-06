@@ -75,3 +75,7 @@ programs (`crates/gbemu-core/src/boot/`) are written by us, from:
 | [dmg-acid2](https://github.com/mattcurrie/dmg-acid2) `v1.0` and [cgb-acid2](https://github.com/mattcurrie/cgb-acid2) `v1.1` | Matt Currie | MIT | test programs for the picture |
 | [SingleStepTests' sm83 set](https://github.com/SingleStepTests/sm83), at `f9c30210245dd691661db39f5ace022c465ecc2f` | the SingleStepTests project | MIT | 500,000 cases that test the processor, read from outside this repository (`CHIP_TESTS`) |
 | [rgbds](https://github.com/gbdev/rgbds) | its authors | MIT | assembles the boot programs (`tools/boot.sh`); not part of a build |
+| [No-Intro](https://no-intro.org) | the No-Intro project | none stated | the names of the releases in the lab's list (`apps/gbemu-lab/games.tsv`), as in its sets; the hashes are of a person's own files, and nothing else of it is used |
+
+This software is based in part on the work of the Independent JPEG Group (through the
+`jpeg-encoder` crate, which writes screenshots).

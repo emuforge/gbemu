@@ -8,9 +8,8 @@ permissions:
 jobs:
   emulator:
     uses: emuforge/forge/.github/workflows/emulator.yml@main
-  # When there is an app to package (apps/gbemu and packaging/), this names each build, makes its
-  # Linux packages, and publishes a pre-release for each commit to main. It has to be here
-  # before the launch:
+  # The Linux packages and the Android app, published as a pre-release for each commit to main.
+  # It is turned on at the launch, when gbemu's repository is made:
   #
   # release:
   #   needs: emulator
@@ -19,3 +18,5 @@ jobs:
   #     id-token: write
   #     attestations: write
   #   uses: emuforge/forge/.github/workflows/emulator-release.yml@main
+  #   # emuforge's key for the Android app, used only for a push to main.
+  #   secrets: inherit
