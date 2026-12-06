@@ -1822,6 +1822,42 @@ impl Gb {
         self.oam_write_blocked = self.is_cgb();
     }
 
+    /// Mode 3 after the window's check (arm 109): a pixel inserted where the
+    /// window starts, and the objects that are passed.
+    #[inline(always)]
+    fn mode3_after_window(&mut self) {
+        if self.io_registers[IO_WX as usize] == self.position_in_line.wrapping_add(7)
+            && (!self.is_cgb() || self.io_registers[IO_WX as usize] == 0)
+            && self.wx_triggered
+            && !self.window_is_being_fetched
+            && self.fetcher_state == FETCHER_GET_TILE_T1
+            && self.bg_fifo.size == 8
+        {
+            // Insert a pixel right at the FIFO's end
+            self.insert_bg_pixel = true;
+        }
+
+        /* Handle objects */
+        /* When the object enabled bit is off, this proccess is skipped entirely on the DMG, but not on the CGB.
+        On the CGB, this bit is checked only when the pixel is actually popped from the FIFO. */
+
+        while self.n_visible_objs != 0
+            && self.objects_x[self.n_visible_objs as usize - 1] < self.x_for_object_match()
+        {
+            self.n_visible_objs -= 1;
+        }
+
+        self.during_object_fetch = true;
+    }
+
+    /// Whether an object is fetched here (arm 110).
+    #[inline(always)]
+    fn mode3_object_here(&mut self) -> bool {
+        self.n_visible_objs != 0
+            && (self.io_registers[IO_LCDC as usize] & LCDC_OBJ_EN != 0 || self.is_cgb())
+            && self.objects_x[self.n_visible_objs as usize - 1] == self.x_for_object_match()
+    }
+
     /// `x_for_object_match`.
     fn x_for_object_match(&mut self) -> u8 {
         let ret = self.position_in_line.wrapping_add(8);
@@ -2418,41 +2454,11 @@ impl Gb {
                     label = 109;
                 }
                 109 => {
-                    if self.io_registers[IO_WX as usize] == self.position_in_line.wrapping_add(7)
-                        && (!self.is_cgb() || self.io_registers[IO_WX as usize] == 0)
-                        && self.wx_triggered
-                        && !self.window_is_being_fetched
-                        && self.fetcher_state == FETCHER_GET_TILE_T1
-                        && self.bg_fifo.size == 8
-                    {
-                        // Insert a pixel right at the FIFO's end
-                        self.insert_bg_pixel = true;
-                    }
-
-                    /* Handle objects */
-                    /* When the object enabled bit is off, this proccess is skipped entirely on the DMG, but not on the CGB.
-                    On the CGB, this bit is checked only when the pixel is actually popped from the FIFO. */
-
-                    while self.n_visible_objs != 0
-                        && self.objects_x[self.n_visible_objs as usize - 1]
-                            < self.x_for_object_match()
-                    {
-                        self.n_visible_objs -= 1;
-                    }
-
-                    self.during_object_fetch = true;
+                    self.mode3_after_window();
                     label = 110;
                 }
                 110 => {
-                    if self.n_visible_objs != 0
-                        && (self.io_registers[IO_LCDC as usize] & LCDC_OBJ_EN != 0 || self.is_cgb())
-                        && self.objects_x[self.n_visible_objs as usize - 1]
-                            == self.x_for_object_match()
-                    {
-                        label = 111;
-                    } else {
-                        label = 113;
-                    }
+                    label = if self.mode3_object_here() { 111 } else { 113 };
                 }
                 111 => {
                     if self.fetcher_state < FETCHER_GET_TILE_DATA_HIGH_T2
@@ -2557,6 +2563,61 @@ impl Gb {
                     label = 110;
                 }
                 113 => {
+                    if shortcuts() {
+                        // Arms 113, 21, 108, 109 and 110 in one loop, for as long
+                        // as they go from one to the next: the same statements in
+                        // the same order. At the head of 108 when the window may
+                        // start, and of 111 when an object is here, the loop gives
+                        // the arm to the state machine before running any of it.
+                        loop {
+                            // abort_fetching_object:
+                            self.object_fetch_aborted = false;
+                            self.during_object_fetch = false;
+
+                            self.render_pixel_if_possible();
+                            self.advance_fetcher_state_machine(&mut cycles);
+                            if self.position_in_line == 160 {
+                                label = 114;
+                                break;
+                            }
+
+                            self.cycles_for_line = self.cycles_for_line.wrapping_add(1);
+                            // GB_SLEEP(gb, display, 21, 1)
+                            self.display_cycles = self.display_cycles.wrapping_sub(2);
+                            if self.display_cycles <= 0 {
+                                self.display_state = 21;
+                                return;
+                            }
+
+                            // 21
+                            if self.wx_166_interrupt_glitch {
+                                self.mode_for_interrupt = 0;
+                                self.stat_update();
+                            }
+
+                            // 108
+                            if !self.wy_just_checked
+                                && !self.wx_triggered
+                                && self.wy_triggered
+                                && (self.io_registers[IO_LCDC as usize] & LCDC_WIN_ENABLE) != 0
+                            {
+                                label = 108;
+                                break;
+                            }
+                            self.wx_166_interrupt_glitch = false;
+                            self.wy_just_checked = false;
+
+                            // 109
+                            self.mode3_after_window();
+
+                            // 110
+                            if self.mode3_object_here() {
+                                label = 111;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     // abort_fetching_object:
                     self.object_fetch_aborted = false;
                     self.during_object_fetch = false;
@@ -3549,7 +3610,8 @@ mod tests {
             gb.io_registers[register as usize] = rng.next() as u8;
         }
         gb.io_registers[IO_WY as usize] = (rng.next() % 160) as u8;
-        gb.io_registers[IO_WX as usize] = (rng.next() % 176) as u8;
+        gb.io_registers[IO_WX as usize] =
+            if rng.next().is_multiple_of(4) { 166 } else { (rng.next() % 176) as u8 };
         gb.io_registers[IO_STAT as usize] =
             (gb.io_registers[IO_STAT as usize] & 7) | (rng.next() as u8 & 0x78);
         gb.interrupt_enable = rng.next() as u8;
@@ -3566,7 +3628,7 @@ mod tests {
 
     /// Runs the display of a console whose LCD is on, with a random picture that
     /// changes every 600 steps, in steps of up to 32 cycles as the CPU gives them,
-    /// some forced. At every 7th step, and every step in the OAM search or at a
+    /// some forced, and now and then a check of WY scheduled. At every 7th step, and every step in the OAM search or at a
     /// batch point, it runs the display from there twice, with its shortcuts and
     /// with the exact code, in the same 8 calls, and compares the saved state and
     /// the picture after each. Returns how many checks started in the OAM search
@@ -3605,6 +3667,10 @@ mod tests {
                     );
                 }
             }
+            // As a write to WY or LCDC would.
+            if rng.next().is_multiple_of(256) {
+                gb.wy_check_scheduled = true;
+            }
             gb.display_run(rng.next() % 33, rng.next().is_multiple_of(64));
         }
         (in_search, with_objects, DRAWN.with(|drawn| drawn.get()))
@@ -3613,7 +3679,7 @@ mod tests {
     #[test]
     fn the_display_s_shortcuts_leave_what_the_exact_code_leaves_on_a_dmg() {
         let (in_search, with_objects, drawn) =
-            shortcuts_match_the_exact_code(Model::DmgB, 20_000, 1);
+            shortcuts_match_the_exact_code(Model::DmgB, 30_000, 1);
         assert!(drawn > 1000, "only {drawn} lines drawn at once");
         assert!(in_search > 1000, "only {in_search} checks in the OAM search");
         assert!(with_objects > 1000, "only {with_objects} checks with objects");
@@ -3622,7 +3688,7 @@ mod tests {
     #[test]
     fn the_display_s_shortcuts_leave_what_the_exact_code_leaves_on_a_cgb() {
         let (in_search, with_objects, drawn) =
-            shortcuts_match_the_exact_code(Model::CgbE, 20_000, 2);
+            shortcuts_match_the_exact_code(Model::CgbE, 30_000, 2);
         assert!(drawn > 1000, "only {drawn} lines drawn at once");
         assert!(in_search > 1000, "only {in_search} checks in the OAM search");
         assert!(with_objects > 1000, "only {with_objects} checks with objects");
