@@ -78,8 +78,9 @@ to set the clock again. The app writes the save when the game has written to its
 ## Rumble, the camera and the tilt sensor
 
 - **Rumble.** On the MBC5's rumble cartridges, bit 3 of the RAM bank turns the motor on and off,
-  and the TPP1 has three strengths. The core keeps the motor's state, but does not give it to the
-  front end yet, so gamepads do not rumble.
+  and the TPP1 has three strengths. While the app's Rumble setting is on, the core gives the share
+  of each frame that the motor ran (`GameBoy::rumble`, as SameBoy measures it), and the gamepad
+  rumbles that strongly. Games without a motor do not rumble.
 - **The Pocket Camera.** Its chip takes a picture when the game asks, in the time that the real one
   takes, and processes it as the camera's chip does: exposure, gain, edges and dithering, then tiles
   in its RAM. The camera only counts while the processor runs, as it uses the console's clock. The

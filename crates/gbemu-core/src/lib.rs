@@ -338,6 +338,31 @@ impl GameBoy {
         self.gb.apu_output.samples.iter().map(|sample| [sample.left, sample.right])
     }
 
+    /// Whether the cartridge has a rumble motor: an MBC5 with one, or a TPP1
+    /// whose header says that it has one.
+    pub fn has_rumble(&self) -> bool {
+        self.gb.cartridge_type.has_rumble
+            && (self.gb.cartridge_type.mbc_type != mbc::MbcType::Tpp1
+                || self.gb.rom.get(0x153).is_some_and(|features| features & 1 != 0))
+    }
+
+    /// Whether [`GameBoy::rumble`] follows the cartridge's motor. Off at first.
+    /// It changes nothing that the console does: only what it reports.
+    pub fn set_rumble(&mut self, on: bool) {
+        self.gb.set_rumble_mode(if on {
+            rumble::RumbleMode::CartridgeOnly
+        } else {
+            rumble::RumbleMode::Disabled
+        });
+    }
+
+    /// How strongly the cartridge's motor ran in the last frame, from 0 to 1:
+    /// the share of the time that the game had it on, as SameBoy measures it.
+    /// 0 while [`GameBoy::set_rumble`] is off.
+    pub fn rumble(&self) -> f32 {
+        self.gb.rumble_amplitude as f32
+    }
+
     /// Sets how the Game Boy Color's colours are shown. The monochrome models'
     /// shades are set with [`GameBoy::set_dmg_palette`].
     pub fn set_color_correction(&mut self, mode: ColorCorrection) {
@@ -490,6 +515,41 @@ mod tests {
             assert_eq!(model.is_color(), model.internal() >= model::Model::Cgb0);
             assert_eq!(format!("{model:?}"), format!("{:?}", model.internal()));
         }
+    }
+
+    /// A cartridge of this type whose program writes `bank` to $4000 for ever.
+    fn writes_to_4000(cartridge_type: u8, bank: u8) -> Vec<u8> {
+        let mut rom = vec![0; 0x8000];
+        // LD A,bank; LD ($4000),A; JR to the LD ($4000),A
+        rom[0x100..0x107].copy_from_slice(&[0x3E, bank, 0xEA, 0x00, 0x40, 0x18, 0xFB]);
+        rom[0x147] = cartridge_type;
+        rom
+    }
+
+    #[test]
+    fn a_rumble_cartridge_reports_its_motor_only_while_rumble_is_on() {
+        // MBC5 with rumble ($1C): bit 3 of what is written at $4000 runs the motor.
+        let mut gb = GameBoy::new(Model::DmgB, boot::for_model(Model::DmgB), 0).unwrap();
+        gb.load_rom(&writes_to_4000(0x1C, 0x08)).unwrap();
+        assert!(gb.has_rumble());
+        for _ in 0..80 {
+            gb.run_frame(0);
+        }
+        assert_eq!(gb.rumble(), 0.0, "off until it is turned on");
+        gb.set_rumble(true);
+        gb.run_frame(0);
+        gb.run_frame(0);
+        assert!(gb.rumble() > 0.9, "{}", gb.rumble());
+
+        gb.load_rom(&writes_to_4000(0x1C, 0x00)).unwrap();
+        gb.set_rumble(true);
+        for _ in 0..80 {
+            gb.run_frame(0);
+        }
+        assert_eq!(gb.rumble(), 0.0, "the motor is off");
+
+        gb.load_rom(&writes_to_4000(0x19, 0x08)).unwrap();
+        assert!(!gb.has_rumble(), "an MBC5 without a motor");
     }
 
     #[test]

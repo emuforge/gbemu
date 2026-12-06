@@ -53,8 +53,7 @@ and what is missing here. Take a row out when a test shows that it is kept.
 |---|---|
 | 1, 2 | the C API is not built for gbemu. `--core` and the libretro core are forge's, and have not been tried in a front end with gbemu. The libretro core is published for Linux only |
 | 4 | button mapping is forge-app's, and has not been tried with a gamepad by a person |
-| 5 | rumble: the core keeps a rumble cartridge's motor, but does not give it to the front end yet |
-| 7 | determinism is by design (no clock, no host's random numbers, `libm` for floating point), and tests compare parts. No check yet runs whole games twice and from a savestate |
+| 7 | determinism is by design (no clock, no host's random numbers, `libm` for floating point), and the lab's `steady` runs whole games twice from power on and from a savestate, and compares them. It has not been run over the whole library |
 | 8 | no speed standard yet, and the app is not measured in use |
 | 9 | the comparison with SameBoy covers pictures in 16 games, and not yet sound, memory or the whole library ([above](#compared-with-the-base)). The app has not been tested as a player sees it |
 
@@ -63,7 +62,7 @@ and what is missing here. Take a row out when a test shows that it is kept.
 - **Not there:** a link cable and another console, the Game Boy Printer, infrared between two
   consoles, and the Super Game Boy's borders and colours.
 - **Not given by a front end:** a picture for the Pocket Camera (its sensor sees noise), a tilt for
-  the MBC7 (it reads level), rumble to the gamepad, and moving a cartridge's clock on to the host's
+  the MBC7 (it reads level), and moving a cartridge's clock on to the host's
   time (it counts only while the console runs).
 - **The boot programs:** on the Color, DIV, LY and STAT at the hand-off are not the original's yet
   (`boot_div-cgbABCDE` does not pass), and video memory is left empty where the original leaves its

@@ -23,7 +23,7 @@ It has not been tested with gbemu as a player sees it yet ([Status](status.md#co
 | Ten savestate slots for each game, with pictures, and starting from a state | done: forge-app's slots, with the core's savestates |
 | Settings kept between runs, and changed while a game runs | done, from forge-app. The model waits for a reset; the screens' colours change at once |
 | Rewind and fast forward, from forge | done |
-| Rumble, with a setting to turn it off | planned: the core keeps a rumble cartridge's motor, and does not give it to the front end yet |
+| Rumble, with a setting to turn it off | done: a cartridge with a motor rumbles the gamepad, with forge-app's Rumble setting |
 | 3D picture options | not for this console: it draws in 2D |
 | Widescreen | not for this console: it has no setting of its own for it |
 | Disc speed | not for this console: it has no drive |

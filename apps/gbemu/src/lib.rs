@@ -229,6 +229,19 @@ impl Console for Game {
         self.gb.save_state()
     }
 
+    /// A cartridge with a rumble motor rumbles the gamepad.
+    fn rumbles(&self) -> bool {
+        self.gb.has_rumble()
+    }
+
+    fn set_rumble(&mut self, on: bool) {
+        self.gb.set_rumble(on);
+    }
+
+    fn rumble(&self, _player: usize) -> f32 {
+        self.gb.rumble()
+    }
+
     /// The cartridge's battery RAM is the state's from now on, and is what the app keeps (it
     /// copied the one from before first).
     fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
