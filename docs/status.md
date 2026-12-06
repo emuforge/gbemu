@@ -55,7 +55,7 @@ and what is missing here. Take a row out when a test shows that it is kept.
 | 4 | button mapping is forge-app's, and has not been tried with a gamepad by a person |
 | 7 | determinism is by design (no clock, no host's random numbers, `libm` for floating point), and the lab's `steady` runs whole games twice from power on and from a savestate, and compares them. It has not been run over the whole library |
 | 8 | no speed standard yet, and the app is not measured in use |
-| 9 | the comparison with SameBoy covers pictures in 16 games, and not yet sound, memory or the whole library ([above](#compared-with-the-base)). The app has not been tested as a player sees it |
+| 9 | the comparison with SameBoy covers pictures in 16 games, and not yet sound, memory or the whole library ([above](#compared-with-the-base)). The app was tested on a hidden screen with real keys for the menu, the savestate keys, a state loaded after a restart, damaged states and another game's, and the Rumble setting; not yet for every row of the basics, remapped buttons or gamepads |
 
 ## Known gaps
 
