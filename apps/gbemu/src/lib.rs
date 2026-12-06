@@ -125,6 +125,8 @@ pub static EMULATOR: Emulator = Emulator {
     commit: option_env!("EMUFORGE_BUILD_COMMIT"),
     files: &["gb", "gbc", "sgb", "zip"],
     buttons: &BUTTONS,
+    // A handheld: its picture is in the shape of its own screen at first, not 4:3.
+    own_screen: true,
     settings: &SETTINGS,
     help: "\
 Keys: arrows or W A S D, X (A), Z (B), Enter (Start), Backspace (Select)
