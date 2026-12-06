@@ -1118,6 +1118,17 @@ impl Gb {
         self.io_registers[IO_WAV_START as usize + (self.address_bus & 0xF) as usize]
     }
 
+    /// Not in SameBoy: the part of `apu_run`'s condition that does not depend on
+    /// its time. While it holds, `apu_run(false)` runs at every call.
+    pub(crate) fn apu_runs_every_call(&self) -> bool {
+        (self.apu.square_sweep_calculate_countdown != 0
+            || self.apu.channel_1_restart_hold != 0
+            || self.apu.square_sweep_calculate_countdown_reload_timer != 0)
+            || (self.model <= Model::CgbE
+                && (self.apu.wave_channel.bugged_read_countdown != 0
+                    || (self.apu.wave_channel.enable && self.apu.wave_channel.pulsed)))
+    }
+
     /// `GB_apu_run`: runs the APU for the cycles in `apu.apu_cycles`. Unless
     /// `force` is set, it waits until something has to be done.
     pub(crate) fn apu_run(&mut self, force: bool) {
@@ -1134,12 +1145,7 @@ impl Gb {
                 || ((cycles as u32).wrapping_add(self.apu_output.cycles_since_render)
                     >= self.apu_output.max_cycles_per_sample)
                 || (self.apu_output.sample_cycles >= clock_rate)
-                || (self.apu.square_sweep_calculate_countdown != 0
-                    || self.apu.channel_1_restart_hold != 0
-                    || self.apu.square_sweep_calculate_countdown_reload_timer != 0)
-                || (self.model <= Model::CgbE
-                    && (self.apu.wave_channel.bugged_read_countdown != 0
-                        || (self.apu.wave_channel.enable && self.apu.wave_channel.pulsed)))
+                || self.apu_runs_every_call()
             {
                 force = true;
             }

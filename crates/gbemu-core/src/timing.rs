@@ -721,27 +721,77 @@ impl Gb {
         let total = steps * unit;
 
         // timers_run's ticks, one a step (arm 2 and the loop head: no envelope
-        // tick is pending, and TIMA's reload state machine is idle), with what
-        // advance_cycles then does for the APU. And cpu_run's timing_sync at the
-        // start of each step.
-        let sync = self.interrupt_enable & 0x10 != 0;
-        let apu_cycles = 1u16 << (!self.cgb_double_speed) as u32;
-        let sample_cycles = (self.apu_output.sample_rate << (!self.cgb_double_speed) as u32) << 1;
-        for _ in 0..steps {
-            if sync {
+        // tick is pending, and TIMA's reload state machine is idle). In them DIV
+        // counts up by 4, TIMA counts on each falling edge of its bit without
+        // overflowing, and the serial clock only toggles on each falling edge of
+        // its bit, as no transfer runs: so they are done at once. The DIV-APU bit
+        // does not change. Nothing else reads these until the steps are over.
+        let div = self.div_counter as u32;
+        let new_div = div + 4 * steps;
+        let falling_edges = |bit: u32| new_div / (bit * 2) - div / (bit * 2);
+        let tac = self.io_registers[IO_TAC as usize];
+        if tac & 4 != 0 {
+            let edges = falling_edges(TAC_TRIGGER_BITS[(tac & 3) as usize] as u32);
+            self.io_registers[IO_TIMA as usize] =
+                self.io_registers[IO_TIMA as usize].wrapping_add(edges as u8);
+        }
+        if self.serial_mask != 0 && falling_edges(self.serial_mask as u32) & 1 != 0 {
+            self.serial_master_clock ^= true;
+        }
+        self.div_counter = new_div as u16;
+
+        // cpu_run's timing_sync at the start of each step.
+        if self.interrupt_enable & 0x10 != 0 {
+            for _ in 0..steps {
                 self.timing_sync();
+                self.cycles_since_last_sync = self.cycles_since_last_sync.wrapping_add(unit as u64);
             }
-            self.set_internal_div_counter(self.div_counter.wrapping_add(4));
-            self.apu.apu_cycles = self.apu.apu_cycles.wrapping_add(apu_cycles);
+        } else {
+            self.cycles_since_last_sync = self.cycles_since_last_sync.wrapping_add(total as u64);
+        }
+
+        // With each tick, the time timers_run gives the APU, and the apu_run(false)
+        // of advance_cycles. That returns at once until the tick at which its
+        // condition holds, found here from its time; between ticks it does
+        // nothing, as its cycles are 0 or what they were at the last check.
+        let apu_cycles = 1u32 << (!self.cgb_double_speed) as u32;
+        let sample_cycles = (self.apu_output.sample_rate << (!self.cgb_double_speed) as u32) << 1;
+        let clock_rate = self.get_clock_rate();
+        let mut ticks = steps;
+        while ticks != 0 {
+            let mut due = 1;
+            if !self.apu_runs_every_call() {
+                let so_far = self.apu.apu_cycles as u32 + self.apu_output.cycles_since_render;
+                due = self
+                    .apu_output
+                    .max_cycles_per_sample
+                    .saturating_sub(so_far)
+                    .div_ceil(apu_cycles);
+                if sample_cycles != 0 {
+                    due = due.min(
+                        clock_rate
+                            .saturating_sub(self.apu_output.sample_cycles)
+                            .div_ceil(sample_cycles),
+                    );
+                }
+                due = due.max(1);
+            }
+            let run = due <= ticks;
+            let n = due.min(ticks);
+            self.apu.apu_cycles = self.apu.apu_cycles.wrapping_add((apu_cycles * n) as u16);
             self.apu_output.sample_cycles =
-                self.apu_output.sample_cycles.wrapping_add(sample_cycles);
-            // The next step's advance_cycles sets the mask again before anything
-            // can read it, so the calls without a tick need not.
+                self.apu_output.sample_cycles.wrapping_add(sample_cycles * n);
+            ticks -= n;
+            // Each call of advance_cycles sets pcm_mask before apu_run.
             self.apu.pcm_mask = [0xFF, 0xFF];
-            // Without a tick, apu_run(false) does nothing: its cycles are 0 or
-            // what they were at the last check.
-            self.apu_run(false);
-            self.cycles_since_last_sync = self.cycles_since_last_sync.wrapping_add(unit as u64);
+            if run {
+                self.apu_run(false);
+                // A call of the DMG's after the tick sets it again: the tick is in
+                // the first half of a step when 2 cycles bring div_cycles above 0.
+                if ticks == 0 && dmg && self.div_cycles >= -1 {
+                    self.apu.pcm_mask = [0xFF, 0xFF];
+                }
+            }
         }
 
         self.dma_cycles = call_cycles;
@@ -803,6 +853,9 @@ mod halt_tests {
         ie: u8,
         ime: bool,
         sound: bool,
+        /// Move the timer's ticks 2 cycles earlier after the boot program, so that
+        /// on the DMG they fall in the first half of a halted step.
+        early_ticks: bool,
     }
 
     /// A 32 KiB ROM: interrupt handlers that return, and at $150 a program that sets
@@ -925,6 +978,9 @@ mod halt_tests {
         while !gb.boot_rom_finished || gb.pc() < 0x150 {
             gb.run();
         }
+        if setup.early_ticks {
+            gb.div_cycles += 2;
+        }
         if setup.cartridge == 0x10 {
             // Let a second of the clock pass during the test.
             gb.rtc_cycles = gb.get_unmultiplied_clock_rate() * 2 - 50_000;
@@ -941,7 +997,18 @@ mod halt_tests {
                     gb.run();
                     assert_eq!(seen(&gb), before);
                 }
-                assert_eq!(state(&quick), state(&gb));
+                let (quick, exact) = (state(&quick), state(&gb));
+                if let Some((field, (a, b))) =
+                    quick.split(';').zip(exact.split(';')).enumerate().find(|(_, (a, b))| a != b)
+                {
+                    let at = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+                    let from = a[..at].rfind(", ").unwrap_or(0);
+                    panic!(
+                        "after {steps} quiet steps, field {field} is {:.80}, not {:.80}",
+                        &a[from..],
+                        &b[from..]
+                    );
+                }
                 checked += steps;
             }
             gb.run();
@@ -967,6 +1034,7 @@ mod halt_tests {
             ie: 0x1F,
             ime: true,
             sound: true,
+            early_ticks: true,
         };
         assert!(check(&setup, 2) > 2_000);
     }
@@ -985,6 +1053,7 @@ mod halt_tests {
             ie: 1,
             ime: false,
             sound: true,
+            early_ticks: false,
         };
         assert!(check(&setup, 2) > 20_000);
     }
@@ -1003,6 +1072,7 @@ mod halt_tests {
             ie: 0x0F,
             ime: false,
             sound: true,
+            early_ticks: false,
         };
         assert!(check(&setup, 2) > 2_000);
     }
@@ -1021,6 +1091,7 @@ mod halt_tests {
             ie: 0x0D,
             ime: true,
             sound: true,
+            early_ticks: false,
         };
         assert!(check(&setup, 2) > 2_000);
     }
@@ -1039,6 +1110,7 @@ mod halt_tests {
             ie: 0x0D,
             ime: true,
             sound: true,
+            early_ticks: false,
         };
         assert!(check(&setup, 2) > 1_000);
     }
