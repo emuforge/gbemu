@@ -47,6 +47,34 @@ the original's logo and its own variables are its own. Nothing inside it is logg
 no address that it runs at, and none of its reads of itself. `--writes PATH` keeps its writes to the
 I/O registers with their time. Keep all of this, and pictures of its logo, outside the repository.
 
+**Over many games:** `tools/compatibility.py cases FOLDER` lists the retail games of a folder of
+zips, and forge's `tools/firmware.py run` runs `compare` on each, 8 at a time, into a folder outside
+the repository:
+
+```
+python3 tools/compatibility.py cases "GAME BOY FOLDER" > /tmp/gb.json
+python3 FORGE/tools/firmware.py run target/release/gbemu-dev /tmp/gb.json /tmp/fw-gb --firmware DUMP --jobs 8
+grep -h '^differs' /tmp/fw-gb/*.txt | sed 's/: original.*//' | sort | uniq -c
+```
+
+**The Color's table** of colours and times (`crates/gbemu-core/src/boot/compatibility.inc`) is made
+from such reports, of both folders, and the 12 colour sets a player can choose
+(`crates/gbemu-core/src/choices.rs`) from runs with each set of buttons held during the boot, in two
+games whose own colours differ:
+
+```
+python3 tools/compatibility.py cases "GAME BOY COLOR FOLDER" > /tmp/gbc.json
+python3 tools/compatibility.py cases "GAME BOY FOLDER" --hold --game "Tetris (World) (Rev 1).zip" \
+    --game "Bomberman GB (USA, Europe) (SGB Enhanced).zip" > /tmp/hold.json
+# firmware.py run as above, into /tmp/fw-gbc and /tmp/fw-hold
+python3 tools/compatibility.py make /tmp/fw-gb /tmp/fw-gbc --holds /tmp/fw-hold
+tools/boot.sh
+```
+
+`make` says how well the observations fit the rule (`docs/hw/boot.md`) and fails when one does not.
+`cgb.asm`'s `DIV_OFFSET`, `PPU_OFFSET` and `FRAMES` are found by comparing again after a change to
+its timing: assemble other values with `rgbasm -D`.
+
 ## This documentation
 
 It is the Markdown in `docs/`, and emuforge.org makes the pages. The harness says
