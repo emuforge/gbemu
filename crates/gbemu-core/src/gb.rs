@@ -789,6 +789,9 @@ gb_struct! {
             returned_open_bus: bool = false,
             addr_for_hdma_conflict: u16 = 0,
             during_div_write: bool = false,
+            /// Not in SameBoy: the CPU's last pass of a loop, for passing a loop
+            /// that waits at once (timing.rs).
+            wait_pass: crate::timing::WaitPass = crate::timing::WaitPass::NEW,
 
             // Statics of SameBoy's C files, which are per console here.
             /// `seed` in random.c.
@@ -1237,7 +1240,9 @@ impl Gb {
     /// `GB_run`: runs one CPU step (an instruction, or an interrupt, halt or stop
     /// step) and returns the cycles it took, in 8 MHz units. Unlike SameBoy's, a
     /// halt step can first run the halted steps before it in which nothing can
-    /// happen (`halt_quiet_steps`), and its cycles count with it.
+    /// happen (`halt_quiet_steps`), and an instruction that ends a pass of a loop
+    /// that waits can then run the passes after it that would repeat it
+    /// (`wait_quiet_passes`); their cycles count with the step.
     pub(crate) fn run(&mut self) -> u32 {
         self.vblank_just_occured = false;
 
@@ -1548,6 +1553,8 @@ impl Gb {
         self.model = model;
         // Left out: the accessory, and the state's version (SameBoy's own save
         // states).
+        // Not in SameBoy: no pass of a loop has been seen.
+        self.wait_pass = crate::timing::WaitPass::NEW;
 
         self.reset_mbc();
 

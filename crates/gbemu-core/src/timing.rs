@@ -611,6 +611,19 @@ impl Gb {
         {
             return 0;
         }
+        self.quiet_steps(false)
+    }
+
+    /// The part of `halt_quiet_steps` that does not depend on the CPU: how many
+    /// whole steps of 4 CPU cycles can pass from now in which no part other than
+    /// the CPU acts or can be seen, as long as the CPU only reads memory that no
+    /// part changes (the halted CPU reads nothing; for a loop that waits, see
+    /// `wait_quiet_passes`). 0 when anything is not simple.
+    ///
+    /// `synced`: the CPU reads I/O registers that sync the display first
+    /// (`display_sync`). Then the display must not act even at a sync, so a batch
+    /// point counts as acting as soon as its cycles are positive.
+    pub(crate) fn quiet_steps(&self, synced: bool) -> u32 {
         if self.speed_switch_countdown != 0
             || self.speed_switch_halt_countdown != 0
             || self.speed_switch_freeze != 0
@@ -660,10 +673,11 @@ impl Gb {
         }
         let display_cycles = self.display_cycles as i64;
         // Sleeping, it acts when display_cycles becomes positive; at a batch
-        // point, when it reaches the batch's length.
+        // point, when it reaches the batch's length, or at a sync (display_run
+        // with 0 cycles and force) as soon as it is positive.
         let threshold: i64 = match self.display_state {
-            5 => 80 * 2,
-            3 => self.mode3_batching_length as i64 * 2,
+            5 if !synced => 80 * 2,
+            3 if !synced => self.mode3_batching_length as i64 * 2,
             _ => 1,
         };
         let mut display_room = threshold - 1 - display_cycles;
@@ -839,6 +853,296 @@ impl Gb {
     }
 }
 
+/// The most calls of `advance_cycles` that a pass of a loop that waits may have.
+pub(crate) const WAIT_CALLS_MAX: usize = 24;
+/// The most reads of I/O registers that a pass of a loop that waits may have.
+pub(crate) const WAIT_IO_READS_MAX: usize = 4;
+
+/// Not in SameBoy: what the CPU has done since it last went back in the program
+/// (a pass of a loop), so that a loop that waits can be passed at once
+/// (`wait_quiet_passes`). It is not part of the console's state: a reset starts
+/// it again, and nothing that is saved depends on it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WaitPass {
+    /// The registers (PC is the head of the loop), IME and the data bus when the
+    /// pass started.
+    registers: [u16; REGISTERS_16_BIT],
+    ime: bool,
+    data_bus: u8,
+    data_bus_decay_countdown: u32,
+    /// Whether the pass could be repeated so far: it wrote nothing, read only
+    /// ROM, WRAM, HRAM and the I/O registers of `passable_io_read`, took no
+    /// interrupt, ran no `ei`, did not halt or stop, ran no HDMA, triggered no OAM
+    /// bug, and started with no OAM DMA, pending IME change or halt bug.
+    pub(crate) clean: bool,
+    /// Whether the pass read an I/O register that syncs the display
+    /// (`passable_io_read`): then `io_reads` has the register and the value
+    /// that each read gave.
+    pub(crate) synced: bool,
+    pub(crate) io_reads: [(u8, u8); WAIT_IO_READS_MAX],
+    pub(crate) io_reads_len: u8,
+    /// The CPU cycles of each call of `advance_cycles` in the pass, in order.
+    calls: [u8; WAIT_CALLS_MAX],
+    len: u8,
+    /// In a test that steps exactly: the passes that `wait_pass_end` found it
+    /// could run at once, and the calls of each (`len` of them).
+    #[cfg(test)]
+    pub(crate) found: (u32, [u8; WAIT_CALLS_MAX], u8),
+}
+
+impl WaitPass {
+    pub(crate) const NEW: WaitPass = WaitPass {
+        registers: [0; REGISTERS_16_BIT],
+        ime: false,
+        data_bus: 0,
+        data_bus_decay_countdown: 0,
+        clean: false,
+        synced: false,
+        io_reads: [(0, 0); WAIT_IO_READS_MAX],
+        io_reads_len: 0,
+        calls: [0; WAIT_CALLS_MAX],
+        len: 0,
+        #[cfg(test)]
+        found: (0, [0; WAIT_CALLS_MAX], 0),
+    };
+
+    /// Notes a call of `advance_cycles` by the CPU.
+    #[inline(always)]
+    pub(crate) fn record(&mut self, cycles: u8) {
+        if self.clean {
+            if (self.len as usize) < WAIT_CALLS_MAX {
+                self.calls[self.len as usize] = cycles;
+                self.len += 1;
+            } else {
+                self.clean = false;
+            }
+        }
+    }
+}
+
+/// Set in a test to make the CPU run every pass of a loop that waits, as SameBoy
+/// does, so that the test can compare `advance_waiting_quietly` with it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXACT_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Not in SameBoy: passing a loop that waits.
+impl Gb {
+    /// Called by `cpu_run` when an instruction has taken the CPU back in the
+    /// program (to the same address or before it), which ends a pass of a loop
+    /// and starts the next. When the pass ended as it started, the passes that
+    /// `wait_quiet_passes` finds are run at once, and the next pass starts from
+    /// the same state.
+    #[inline(never)]
+    pub(crate) fn wait_pass_end(&mut self) {
+        let pass = &self.wait_pass;
+        let repeated = pass.clean
+            && pass.registers == self.registers
+            && pass.ime == self.ime
+            && pass.data_bus == self.data_bus
+            && pass.data_bus_decay_countdown == self.data_bus_decay_countdown
+            && pass.io_reads[..pass.io_reads_len as usize]
+                .iter()
+                .all(|&(reg, value)| self.io_registers[reg as usize] == value);
+        if repeated {
+            let passes = self.wait_quiet_passes();
+            if passes != 0 {
+                let pass = self.wait_pass;
+                if self.bus_wait_skipping_allowed() {
+                    self.advance_waiting_quietly(passes, &pass.calls[..pass.len as usize]);
+                } else {
+                    #[cfg(test)]
+                    {
+                        self.wait_pass.found = (passes, pass.calls, pass.len);
+                    }
+                }
+            }
+        }
+        let clean = self.dma_current_dest == 0xA1 && !self.ime_toggle && !self.halt_bug;
+        let pass = &mut self.wait_pass;
+        pass.registers = self.registers;
+        pass.ime = self.ime;
+        pass.data_bus = self.data_bus;
+        pass.data_bus_decay_countdown = self.data_bus_decay_countdown;
+        pass.clean = clean;
+        pass.synced = false;
+        pass.io_reads_len = 0;
+        pass.len = 0;
+    }
+
+    /// How many more passes of the loop that the CPU has just been around can be
+    /// run at once, with the calls of `advance_cycles` that the pass made, when
+    /// the pass ended as it started (`wait_pass_end`). 0 when anything is not
+    /// simple.
+    ///
+    /// Why the passes repeat exactly: the pass started and ended with the same
+    /// registers, flags, IME and data bus, and wrote nothing (`WaitPass::clean`).
+    /// It read ROM, WRAM and HRAM, which only the CPU's writes change (OAM DMA
+    /// and HDMA write only OAM and VRAM, and neither runs: OAM DMA was idle at
+    /// the start of the pass and only a write starts it, and the CPU ran no
+    /// HDMA). Those reads change nothing but the data bus, which the pass leaves
+    /// as it found it, and the address bus, which each pass leaves the same. It
+    /// may also have read IF, STAT, LY and registers that only the CPU writes,
+    /// which sync the display and then give the register's value: each still
+    /// has the value that the pass read, and until the bound none changes (no
+    /// display state runs, and no interrupt flag is set), nor does a sync do
+    /// anything (`quiet_steps` with `synced`: the display's cycles stay at most
+    /// 0 and its line does not end). So the next pass reads the same values,
+    /// takes the same branches and makes the same calls of `advance_cycles`, as
+    /// long as nothing else in the console changes what the CPU sees or does: no
+    /// interrupt is taken (none is pending with IME set, the pass ran no `ei`,
+    /// and no flag is set before the bound), no HDMA starts (only at an hblank,
+    /// which is a display state), the speed does not switch, `timing_sync` is not
+    /// called (only with the joypad interrupt enabled, which then rules this
+    /// out), and the frame does not end now (`run_frame` stops after this
+    /// instruction when a vblank happened in it). `quiet_steps` gives the steps
+    /// of 4 CPU cycles in which no part acts, and only whole passes within them
+    /// are counted.
+    pub(crate) fn wait_quiet_passes(&self) -> u32 {
+        // A frame that ends in this step ends where the CPU is now (`run_frame`).
+        if self.vblank_just_occured
+            || self.halted
+            || self.stopped
+            || self.ime_toggle
+            || self.halt_bug
+            || self.hdma_on
+            || self.pending_cycles != 0
+            || self.dma_current_dest != 0xA1
+            || self.interrupt_enable & 0x10 != 0
+            || (self.ime && self.interrupt_enable & self.io_registers[IO_IF as usize] & 0x1F != 0)
+            // The camera counts the CPU's cycles too.
+            || self.cartridge_type.mbc_type == MbcType::Camera
+        {
+            return 0;
+        }
+        let pass = &self.wait_pass;
+        let calls = &pass.calls[..pass.len as usize];
+        if calls.is_empty() || calls.iter().any(|&cycles| cycles % 4 != 0) {
+            return 0;
+        }
+        let pass_steps: u32 = calls.iter().map(|&cycles| cycles as u32 / 4).sum();
+        self.quiet_steps(pass.synced) / pass_steps
+    }
+
+    /// Runs `passes` passes of a loop that waits, each with the calls of
+    /// `advance_cycles` in `calls` (CPU cycles, each a multiple of 4), that
+    /// `wait_quiet_passes` found quiet, with each part run once for all of them.
+    /// The CPU is left as it is: each pass would end where it started.
+    ///
+    /// Why the result is the same: it is `advance_halted_quietly`'s, with the
+    /// CPU's calls. In these steps no part acts on another, so only counters move.
+    /// A call of 4n cycles ticks the timer n times (one tick every 4 cycles), and
+    /// the APU is run as each call runs it, where a call ends, found from its time.
+    /// The data bus is left as it is: each pass leaves it as it found it.
+    pub(crate) fn advance_waiting_quietly(&mut self, passes: u32, calls: &[u8]) {
+        // The timer's ticks at the end of each call of a pass, from its start.
+        let mut ends = [0u32; WAIT_CALLS_MAX];
+        let mut pass_steps = 0;
+        for (end, &cycles) in ends.iter_mut().zip(calls) {
+            pass_steps += cycles as u32 / 4;
+            *end = pass_steps;
+        }
+        let ends = &ends[..calls.len()];
+        // Steps of 4 CPU cycles: one timer tick each.
+        let steps = passes * pass_steps;
+        // A step in 8 MHz units, after advance_cycles' doubling in single speed.
+        let unit: u32 = if self.cgb_double_speed { 4 } else { 8 };
+        let total = steps * unit;
+
+        // timers_run's ticks, one a step, as in advance_halted_quietly.
+        let div = self.div_counter as u32;
+        let new_div = div + 4 * steps;
+        let falling_edges = |bit: u32| new_div / (bit * 2) - div / (bit * 2);
+        let tac = self.io_registers[IO_TAC as usize];
+        if tac & 4 != 0 {
+            let edges = falling_edges(TAC_TRIGGER_BITS[(tac & 3) as usize] as u32);
+            self.io_registers[IO_TIMA as usize] =
+                self.io_registers[IO_TIMA as usize].wrapping_add(edges as u8);
+        }
+        if self.serial_mask != 0 && falling_edges(self.serial_mask as u32) & 1 != 0 {
+            self.serial_master_clock ^= true;
+        }
+        self.div_counter = new_div as u16;
+
+        // The joypad interrupt is disabled, so cpu_run calls no timing_sync.
+        self.cycles_since_last_sync = self.cycles_since_last_sync.wrapping_add(total as u64);
+
+        // With each tick, the time timers_run gives the APU; and at the end of
+        // each call, the apu_run(false) of advance_cycles. That returns at once
+        // until the first call that ends at or after the tick at which its
+        // condition holds, found as in advance_halted_quietly.
+        let call_end_from = |tick: u32| {
+            // The first end of a call at or after `tick` (at least 1).
+            let pass = (tick - 1) / pass_steps;
+            let into = tick - pass * pass_steps;
+            pass * pass_steps + ends.iter().copied().find(|&end| end >= into).unwrap_or(pass_steps)
+        };
+        let apu_cycles = 1u32 << (!self.cgb_double_speed) as u32;
+        let sample_cycles = (self.apu_output.sample_rate << (!self.cgb_double_speed) as u32) << 1;
+        let clock_rate = self.get_clock_rate();
+        let mut done = 0;
+        while done != steps {
+            let mut due = 1;
+            if !self.apu_runs_every_call() {
+                let so_far = self.apu.apu_cycles as u32 + self.apu_output.cycles_since_render;
+                due = self
+                    .apu_output
+                    .max_cycles_per_sample
+                    .saturating_sub(so_far)
+                    .div_ceil(apu_cycles);
+                if sample_cycles != 0 {
+                    due = due.min(
+                        clock_rate
+                            .saturating_sub(self.apu_output.sample_cycles)
+                            .div_ceil(sample_cycles),
+                    );
+                }
+                due = due.max(1);
+            }
+            let run = due <= steps - done;
+            let to = if run { call_end_from(done + due) } else { steps };
+            let n = to - done;
+            self.apu.apu_cycles = self.apu.apu_cycles.wrapping_add((apu_cycles * n) as u16);
+            self.apu_output.sample_cycles =
+                self.apu_output.sample_cycles.wrapping_add(sample_cycles * n);
+            done = to;
+            // Each call of advance_cycles sets pcm_mask before apu_run.
+            self.apu.pcm_mask = [0xFF, 0xFF];
+            if run {
+                self.apu_run(false);
+            }
+        }
+
+        self.dma_cycles = calls[calls.len() - 1] as u16;
+        // camera_run does nothing without a camera, nor dma_run while no OAM DMA
+        // runs.
+        if self.io_registers[IO_LCDC as usize] & LCDC_ENABLE != 0 {
+            self.double_speed_alignment = self.double_speed_alignment.wrapping_add(total as u8);
+        }
+        self.cycles_since_run = self.cycles_since_run.wrapping_add(total);
+        let all_calls = passes * calls.len() as u32;
+        self.rumble_on_cycles =
+            self.rumble_on_cycles.wrapping_add((self.rumble_strength & 3) as u32 * all_calls);
+        self.rumble_off_cycles = self
+            .rumble_off_cycles
+            .wrapping_add(((self.rumble_strength & 3) ^ 3) as u32 * all_calls);
+        // joypad_run does nothing while the joypad is stable.
+        self.display_run(total, false);
+        // Not sensing, the infrared port's counts only fall to 0.
+        self.ir_run(total);
+        // No second passes.
+        self.rtc_run(total);
+
+        // What `run` does after each instruction.
+        if self.io_registers[IO_IF as usize] & 0x10 == 0
+            && (self.io_registers[IO_JOYP as usize] & 0x30) != 0x30
+        {
+            self.joyp_accessed = true;
+        }
+    }
+}
+
 /// Set in a test to make `cpu_run` step one halted step at a time, as SameBoy
 /// does, so that the test can compare `advance_halted_quietly` with it.
 #[cfg(test)]
@@ -851,42 +1155,48 @@ mod halt_tests {
     use super::*;
     use crate::model::Model;
 
-    /// What a halted program sets up before it halts in a loop.
-    struct Setup {
-        model: Model,
-        cartridge: u8,
-        double_speed: bool,
-        tac: u8,
-        tma: u8,
-        stat: u8,
-        lyc: u8,
-        sc: u8,
-        ie: u8,
-        ime: bool,
-        sound: bool,
+    /// What a program sets up before it halts or waits in a loop.
+    pub(super) struct Setup {
+        pub(super) model: Model,
+        pub(super) cartridge: u8,
+        pub(super) double_speed: bool,
+        pub(super) tac: u8,
+        pub(super) tma: u8,
+        pub(super) stat: u8,
+        pub(super) lyc: u8,
+        pub(super) sc: u8,
+        pub(super) ie: u8,
+        pub(super) ime: bool,
+        pub(super) sound: bool,
         /// Move the timer's ticks 2 cycles earlier after the boot program, so that
         /// on the DMG they fall in the first half of a halted step.
-        early_ticks: bool,
+        pub(super) early_ticks: bool,
     }
 
-    /// A 32 KiB ROM: interrupt handlers that return, and at $150 a program that sets
-    /// the registers of `setup`, then halts, clears IF and starts a serial transfer
-    /// again, in a loop.
-    fn rom(setup: &Setup) -> Vec<u8> {
+    /// `ld a, value; ldh [register], a`.
+    pub(super) fn write(code: &mut Vec<u8>, register: u8, value: u8) {
+        code.extend_from_slice(&[0x3E, value, 0xE0, register]);
+    }
+
+    /// A 32 KiB ROM with the header of `setup`, and at $150 a program that sets
+    /// the registers of `setup` and then goes on with what `code` adds.
+    pub(super) fn rom_with(setup: &Setup, code: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
         let mut rom = vec![0u8; 0x8000];
-        for vector in [0x40, 0x48, 0x50, 0x58, 0x60] {
-            rom[vector] = 0xD9; // reti
-        }
         rom[0x100..0x104].copy_from_slice(&[0x00, 0xC3, 0x50, 0x01]); // nop; jp $150
         rom[0x143] = if setup.model >= Model::Cgb0 { 0x80 } else { 0 };
         rom[0x147] = setup.cartridge;
         rom[0x149] = 2;
-        let mut code: Vec<u8> = vec![0xF3, 0x31, 0xFE, 0xFF]; // di; ld sp, $FFFE
-        let mut write = |code: &mut Vec<u8>, register: u8, value: u8| {
-            code.extend_from_slice(&[0x3E, value, 0xE0, register]); // ld a, value; ldh [register], a
-        };
+        let mut program: Vec<u8> = vec![0xF3, 0x31, 0xFE, 0xFF]; // di; ld sp, $FFFE
+        setup_code(setup, &mut program);
+        code(&mut program);
+        rom[0x150..0x150 + program.len()].copy_from_slice(&program);
+        rom
+    }
+
+    /// Sets the registers of `setup`, and IME last.
+    fn setup_code(setup: &Setup, code: &mut Vec<u8>) {
         if setup.double_speed {
-            write(&mut code, 0x4D, 1);
+            write(code, 0x4D, 1);
             code.extend_from_slice(&[0x10, 0x00]); // stop
         }
         if setup.sound {
@@ -906,7 +1216,7 @@ mod halt_tests {
                 (0x22, 0x31),
                 (0x23, 0xC0),
             ] {
-                write(&mut code, register, value);
+                write(code, register, value);
             }
         }
         for (register, value) in [
@@ -918,22 +1228,37 @@ mod halt_tests {
             (0xFF, setup.ie),
             (0x0F, 0),
         ] {
-            write(&mut code, register, value);
+            write(code, register, value);
         }
         if setup.ime {
             code.push(0xFB); // ei
         }
-        let top = code.len();
-        code.push(0x76); // halt
-        code.extend_from_slice(&[0xAF, 0xE0, 0x0F]); // xor a; ldh [IF], a
-        write(&mut code, 0x02, setup.sc);
-        let back = top as i32 - (code.len() as i32 + 2);
-        code.extend_from_slice(&[0x18, back as i8 as u8]); // jr top
-        rom[0x150..0x150 + code.len()].copy_from_slice(&code);
+    }
+
+    /// A 32 KiB ROM: interrupt handlers that return, and at $150 a program that sets
+    /// the registers of `setup`, then halts, clears IF and starts a serial transfer
+    /// again, in a loop.
+    fn rom(setup: &Setup) -> Vec<u8> {
+        let mut rom = rom_with(setup, |code| {
+            let top = code.len();
+            code.push(0x76); // halt
+            code.extend_from_slice(&[0xAF, 0xE0, 0x0F]); // xor a; ldh [IF], a
+            write(code, 0x02, setup.sc);
+            let back = top as i32 - (code.len() as i32 + 2);
+            code.extend_from_slice(&[0x18, back as i8 as u8]); // jr top
+        });
+        for vector in [0x40, 0x48, 0x50, 0x58, 0x60] {
+            rom[vector] = 0xD9; // reti
+        }
         rom
     }
 
     fn console(setup: &Setup) -> Gb {
+        console_with(setup, &rom(setup))
+    }
+
+    /// A console with `rom`, booted for `setup`'s model, with sound.
+    pub(super) fn console_with(setup: &Setup, rom: &[u8]) -> Gb {
         let mut gb = Gb::init(setup.model);
         gb.load_boot_rom_from_buffer(crate::boot::for_model(if setup.model >= Model::Cgb0 {
             crate::Model::CgbE
@@ -941,14 +1266,14 @@ mod halt_tests {
             crate::Model::DmgB
         }));
         gb.random_seed(0);
-        gb.load_rom_from_buffer(&rom(setup));
+        gb.load_rom_from_buffer(rom);
         gb.reset();
         gb.set_sample_rate(48_000);
         gb
     }
 
     /// What a quiet step must leave as it was.
-    fn seen(gb: &Gb) -> String {
+    pub(super) fn seen(gb: &Gb) -> String {
         format!(
             "{:?}",
             (
@@ -964,7 +1289,7 @@ mod halt_tests {
         )
     }
 
-    fn state(gb: &Gb) -> String {
+    pub(super) fn state(gb: &Gb) -> String {
         let mut text = String::new();
         gb.write_saved_fields(&mut text);
         text.push_str(&format!(
@@ -1355,5 +1680,281 @@ mod tests {
         assert_eq!(gb.rtc_second_length, CPU_FREQUENCY * 4);
         gb.set_rtc_multiplier(1.0);
         assert_eq!(gb.rtc_second_length, 0);
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::halt_tests::{Setup, console_with, rom_with, seen, state, write};
+    use super::*;
+    use crate::model::Model;
+
+    /// The loops that wait, as games write them.
+    #[derive(Clone, Copy)]
+    enum Wait {
+        /// `ldh a, [$80]; and a; jr z`: a flag in HRAM that the interrupt handlers
+        /// set.
+        Hram,
+        /// `ld a, [$C000]; and a; jp z`: the same in WRAM, with a jump that makes a
+        /// call of 8 cycles.
+        Wram,
+        /// `bit 0, [hl]; jr z` with HL at $FF80.
+        BitHl,
+        /// `ldh a, [LY]; cp $90; jr nz`, then the same with `jr z`: until vblank
+        /// starts, and then until it ends.
+        Ly,
+        /// `ldh a, [STAT]; and 3; jr nz`, then with `jr z`: into hblank and out.
+        Stat,
+        /// `ldh a, [IF]; and $1F; jr z`, then clearing IF: with IME off.
+        If,
+    }
+
+    /// A ROM whose interrupt handlers set the flag at `$FF80` and `$C000` and
+    /// return, and whose program sets up `setup` and then waits in `wait`, and
+    /// clears the flag, IF and starts a serial transfer again after each wait.
+    fn rom(setup: &Setup, wait: Wait) -> Vec<u8> {
+        let mut rom = rom_with(setup, |code| {
+            code.extend_from_slice(&[0x21, 0x80, 0xFF]); // ld hl, $FF80
+            let top = 0x150 + code.len() as u16;
+            let jr_back = |code: &mut Vec<u8>, opcode: u8, to: u16| {
+                let back = to as i32 - (0x150 + code.len() as i32 + 2);
+                code.extend_from_slice(&[opcode, back as i8 as u8]);
+            };
+            match wait {
+                Wait::Hram => {
+                    code.extend_from_slice(&[0xF0, 0x80, 0xA7]); // ldh a, [$80]; and a
+                    jr_back(code, 0x28, top); // jr z
+                }
+                Wait::Wram => {
+                    code.extend_from_slice(&[0xFA, 0x00, 0xC0, 0xA7]); // ld a, [$C000]; and a
+                    code.extend_from_slice(&[0xCA, top as u8, (top >> 8) as u8]); // jp z
+                }
+                Wait::BitHl => {
+                    code.extend_from_slice(&[0xCB, 0x46]); // bit 0, [hl]
+                    jr_back(code, 0x28, top); // jr z
+                }
+                Wait::Ly | Wait::Stat => {
+                    let (register, and, compare) =
+                        if let Wait::Ly = wait { (0x44, 0xFF, 0x90) } else { (0x41, 3, 0) };
+                    code.extend_from_slice(&[0xF0, register, 0xE6, and, 0xFE, compare]);
+                    jr_back(code, 0x20, top); // jr nz
+                    let second = 0x150 + code.len() as u16;
+                    code.extend_from_slice(&[0xF0, register, 0xE6, and, 0xFE, compare]);
+                    jr_back(code, 0x28, second); // jr z
+                }
+                Wait::If => {
+                    code.extend_from_slice(&[0xF0, 0x0F, 0xE6, 0x1F]); // ldh a, [IF]; and $1F
+                    jr_back(code, 0x28, top); // jr z
+                }
+            }
+            code.extend_from_slice(&[0xAF, 0xE0, 0x80, 0xEA, 0x00, 0xC0]); // xor a; ldh [$80], a; ld [$C000], a
+            code.extend_from_slice(&[0xE0, 0x0F]); // ldh [IF], a
+            write(code, 0x02, setup.sc);
+            code.extend_from_slice(&[0xC3, top as u8, (top >> 8) as u8]); // jp top
+        });
+        for vector in [0x40, 0x48, 0x50, 0x58, 0x60] {
+            // push af; ld a, 1; ldh [$80], a; ld [$C000], a; pop af; reti: 10 bytes,
+            // so the handler starts at the vector and jumps to the rest.
+            rom[vector..vector + 3].copy_from_slice(&[0xC3, 0x00, 0x02]); // jp $200
+        }
+        rom[0x200..0x20A]
+            .copy_from_slice(&[0xF5, 0x3E, 0x01, 0xE0, 0x80, 0xEA, 0x00, 0xC0, 0xF1, 0xD9]);
+        rom
+    }
+
+    fn console(setup: &Setup, wait: Wait) -> Gb {
+        let mut gb = console_with(setup, &rom(setup, wait));
+        while !gb.boot_rom_finished || gb.pc() < 0x150 {
+            gb.run();
+        }
+        gb.wait_pass.found.0 = 0;
+        if setup.cartridge == 0x10 {
+            // Let a second of the clock pass during the test.
+            gb.rtc_cycles = gb.get_unmultiplied_clock_rate() * 2 - 50_000;
+        }
+        gb
+    }
+
+    /// Runs `frames` frames one instruction at a time, as SameBoy does. Where
+    /// `wait_pass_end` finds passes that it could run at once, they are run
+    /// exactly: in each instruction nothing may change that it says cannot, and
+    /// after them the console must be what `advance_waiting_quietly` leaves.
+    /// Returns how many passes were checked.
+    fn check(setup: &Setup, wait: Wait, frames: u32) -> u32 {
+        EXACT_WAIT.set(true);
+        let mut gb = console(setup, wait);
+        let mut checked = 0;
+        let mut frame = 0;
+        while frame < frames {
+            let (passes, calls, len) = gb.wait_pass.found;
+            if passes != 0 {
+                let calls = &calls[..len as usize];
+                let mut quick = gb.clone();
+                quick.advance_waiting_quietly(passes, calls);
+                // In 8 MHz units.
+                let unit = if gb.cgb_double_speed { 1 } else { 2 };
+                let total = passes * calls.iter().map(|&cycles| cycles as u32 * unit).sum::<u32>();
+                let before = seen(&gb);
+                let registers = gb.registers;
+                let mut ran = 0;
+                while ran < total {
+                    gb.wait_pass.found.0 = 0;
+                    ran += gb.run();
+                    assert_eq!(seen(&gb), before);
+                    assert!(!gb.vblank_just_occured);
+                }
+                assert_eq!(ran, total);
+                assert_eq!(gb.registers, registers);
+                let (quick, exact) = (state(&quick), state(&gb));
+                if let Some((field, (a, b))) =
+                    quick.split(';').zip(exact.split(';')).enumerate().find(|(_, (a, b))| a != b)
+                {
+                    panic!(
+                        "after {passes} passes of {calls:?}, field {field} is {a:.80}, not {b:.80}"
+                    );
+                }
+                checked += passes;
+                continue;
+            }
+            gb.run();
+            if gb.vblank_just_occured {
+                frame += 1;
+                gb.apu_output.samples.clear();
+            }
+        }
+        EXACT_WAIT.set(false);
+        checked
+    }
+
+    /// Runs `frames` frames as `run_frame` does, once passing loops at once and
+    /// once exactly, and compares the consoles after each frame.
+    fn frames_match(setup: &Setup, wait: Wait, frames: u32) {
+        let mut exact = console(setup, wait);
+        let mut quick = exact.clone();
+        for frame in 0..frames {
+            EXACT_WAIT.set(true);
+            exact.run_frame();
+            EXACT_WAIT.set(false);
+            quick.run_frame();
+            assert_eq!(state(&quick), state(&exact), "frame {frame}");
+            exact.apu_output.samples.clear();
+            quick.apu_output.samples.clear();
+        }
+    }
+
+    const DMG: Setup = Setup {
+        model: Model::DmgB,
+        cartridge: 0x10,
+        double_speed: false,
+        tac: 5,
+        tma: 0x80,
+        stat: 0x40,
+        lyc: 0x40,
+        sc: 0x81,
+        ie: 0x0F,
+        ime: true,
+        sound: true,
+        early_ticks: false,
+    };
+
+    const CGB: Setup = Setup {
+        model: Model::CgbE,
+        cartridge: 0,
+        double_speed: false,
+        tac: 4,
+        tma: 0xF0,
+        stat: 0x08,
+        lyc: 0,
+        sc: 0x81,
+        ie: 0x0F,
+        ime: true,
+        sound: true,
+        early_ticks: false,
+    };
+
+    const CGB_DOUBLE: Setup = Setup {
+        model: Model::CgbE,
+        cartridge: 0,
+        double_speed: true,
+        tac: 6,
+        tma: 0,
+        stat: 0x20,
+        lyc: 0,
+        sc: 0x81,
+        ie: 0x0D,
+        ime: true,
+        sound: true,
+        early_ticks: false,
+    };
+
+    /// Without interrupts: only the display and IF end the waits.
+    const QUIET: Setup = Setup {
+        model: Model::DmgB,
+        cartridge: 0,
+        double_speed: false,
+        tac: 0,
+        tma: 0,
+        stat: 0,
+        lyc: 0,
+        sc: 0,
+        ie: 0x01,
+        ime: false,
+        sound: true,
+        early_ticks: false,
+    };
+
+    fn all(wait: Wait, at_least: u32) {
+        for (n, setup) in [&DMG, &CGB, &CGB_DOUBLE, &QUIET].into_iter().enumerate() {
+            let checked = check(setup, wait, 3);
+            assert!(checked >= at_least, "setup {n}: {checked} passes");
+            frames_match(setup, wait, 10);
+        }
+    }
+
+    #[test]
+    fn a_flag_in_hram() {
+        all(Wait::Hram, 300);
+    }
+
+    #[test]
+    fn a_flag_in_wram_with_a_jump() {
+        all(Wait::Wram, 300);
+    }
+
+    #[test]
+    fn a_bit_of_hram_through_hl() {
+        all(Wait::BitHl, 300);
+    }
+
+    #[test]
+    fn ly_until_vblank_and_after() {
+        all(Wait::Ly, 100);
+    }
+
+    #[test]
+    fn stat_into_hblank_and_out() {
+        all(Wait::Stat, 100);
+    }
+
+    #[test]
+    fn if_with_ime_off() {
+        all(Wait::If, 50);
+    }
+
+    /// A loop that writes is never passed at once.
+    #[test]
+    fn a_loop_that_writes_is_run() {
+        let rom = rom_with(&QUIET, |code| {
+            let top = 0x150 + code.len() as u16;
+            code.extend_from_slice(&[0xAF, 0xE0, 0x81]); // xor a; ldh [$81], a
+            code.extend_from_slice(&[0xC3, top as u8, (top >> 8) as u8]); // jp top
+        });
+        EXACT_WAIT.set(true);
+        let mut gb = console_with(&QUIET, &rom);
+        for _ in 0..3 {
+            gb.run_frame();
+            assert_eq!(gb.wait_pass.found.0, 0);
+        }
+        EXACT_WAIT.set(false);
     }
 }
