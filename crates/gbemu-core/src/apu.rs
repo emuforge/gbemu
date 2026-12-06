@@ -391,6 +391,24 @@ const DUTIES: [u8; 32] = [
     0, 1, 1, 1, 1, 1, 1, 0, //
 ];
 
+#[cfg(test)]
+thread_local! {
+    /// Tests set this to run the sound as SameBoy does, without the shortcuts
+    /// that leave the same result, to compare the two.
+    static EXACT_SOUND: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Whether the sound may take its shortcuts (`noise_steps_silently` and the like),
+/// which leave every field and sample as SameBoy's code does. Tests can turn
+/// them off to check that.
+#[inline(always)]
+fn sound_shortcuts() -> bool {
+    #[cfg(test)]
+    return !EXACT_SOUND.with(|exact| exact.get());
+    #[cfg(not(test))]
+    true
+}
+
 // apu.c
 impl Gb {
     fn sample_fraction_multiply(&self, multiplier: u32) -> u32 {
@@ -1104,6 +1122,86 @@ impl Gb {
         self.shift_lfsr_with_feedback(cycles_offset, feedback);
     }
 
+    /// Not in SameBoy: whether the noise counter's steps in `apu_run` can change
+    /// nothing but the counter and the LFSR, so that `noise_steps_silently` can
+    /// take them. They can when the channel is off, as a step then only counts;
+    /// or when it is on but silent before the AGB: with `current_volume` 0 and
+    /// `samples[NOISE]` 0, the `update_sample` of every LFSR clock is given 0
+    /// and returns at once, and nothing in the steps changes either value.
+    fn noise_steps_are_silent(&self) -> bool {
+        sound_shortcuts()
+            && (!self.apu.is_active[NOISE]
+                || (self.model <= Model::CgbE
+                    && self.apu.noise_channel.current_volume == 0
+                    && self.apu.samples[NOISE] == 0))
+    }
+
+    /// Not in SameBoy: `apu_run`'s loop over the noise counter's steps for
+    /// `cycles` cycles, for when `noise_steps_are_silent`, returning the cycles
+    /// that the loop leaves (fewer than the counter's countdown).
+    ///
+    /// Why the result is the same: the loop runs a step each time its countdown
+    /// (the first, then `divisor` each) fits in the cycles left, so their number
+    /// and what is left are a division. A step adds 1 to the counter (14 bits)
+    /// and sets `did_step_counter`, so the steps together add their number. The
+    /// LFSR acts only where the bit at `mask` changes, which is when the counter
+    /// before masking reaches a multiple of `mask` (never for bits 14 and 15,
+    /// which the counter does not have), so only those steps are visited, in
+    /// order, while the channel is on: a falling bit latches the feedback on a
+    /// DMG, and a rising one clears `pcm_mask`'s noise half on the last cycle
+    /// (`samples[NOISE]` is 0) and shifts the LFSR without its `update_sample`,
+    /// which would change nothing here.
+    fn noise_steps_silently(&mut self, cycles: u16, divisor: u8) -> u16 {
+        let countdown = self.apu.noise_channel.counter_countdown as u32;
+        let cycles = cycles as u32;
+        if cycles < countdown {
+            return cycles as u16;
+        }
+        let divisor = divisor as u32;
+        let steps = 1 + (cycles - countdown) / divisor;
+        let cycles_left = (cycles - countdown) % divisor;
+        let start = self.apu.noise_channel.counter as u32;
+        let mask: u32 = 1 << (self.io_registers[IO_NR43 as usize] >> 4);
+        if self.apu.is_active[NOISE] && mask < 0x4000 {
+            let dmg = !self.is_cgb();
+            // The first step whose counter is a multiple of mask, then every mask-th.
+            let mut step = mask - (start & (mask - 1));
+            while step <= steps {
+                if (start + step) & mask != 0 {
+                    if step == steps && cycles_left == 0 && !self.cgb_double_speed {
+                        self.apu.pcm_mask[1] &= 0x0F;
+                    }
+                    let feedback =
+                        if dmg { self.apu.noise_feedback_latch } else { self.lfsr_feedback() };
+                    self.shift_lfsr_silently(feedback);
+                } else if dmg {
+                    self.apu.noise_feedback_latch = self.lfsr_feedback();
+                }
+                step += mask;
+            }
+        }
+        self.apu.noise_channel.counter = ((start + steps) & 0x3FFF) as u16;
+        self.apu.noise_channel.did_step_counter = true;
+        self.apu.noise_channel.counter_countdown = divisor as u8;
+        cycles_left as u16
+    }
+
+    /// Not in SameBoy: `shift_lfsr_with_feedback` without `update_lfsr`'s
+    /// `update_sample`, for `noise_steps_silently`.
+    fn shift_lfsr_silently(&mut self, new_high_bit: bool) {
+        self.apu.lfsr_bit_7_before_step = self.apu.noise_channel.lfsr & 0x80 != 0;
+        let noise = &mut self.apu.noise_channel;
+        let high_bit_mask: u16 = if noise.narrow { 0x4040 } else { 0x4000 };
+        noise.lfsr >>= 1;
+        if new_high_bit {
+            noise.lfsr |= high_bit_mask;
+        } else {
+            noise.lfsr &= !high_bit_mask;
+        }
+        noise.current_lfsr_sample = noise.lfsr & 1 != 0;
+        self.apu.lfsr_stepped_in_narrow = noise.narrow;
+    }
+
     fn read_wave_sample_bus(&self) -> u8 {
         /* Model the inactive DMG wave bus as pulled high. The held sample changes
         on a sample clock, not immediately on length expiry or retrigger.
@@ -1463,6 +1561,9 @@ impl Gb {
                 }
                 if self.apu.noise_channel.counter_countdown == 0 {
                     self.apu.noise_channel.counter_countdown = divisor;
+                }
+                if self.noise_steps_are_silent() {
+                    cycles_left = self.noise_steps_silently(cycles, divisor);
                 }
                 // This while doesn't get an unlikely because the noise channel steps frequently enough
                 while cycles_left >= self.apu.noise_channel.counter_countdown as u16 {
@@ -3531,5 +3632,130 @@ mod tests {
         );
         gb.set_sample_rate(0);
         assert_eq!(gb.apu_output.max_cycles_per_sample, 0x400);
+    }
+
+    /// Runs `f` as SameBoy's code does, without the sound's shortcuts.
+    fn exactly<R>(f: impl FnOnce() -> R) -> R {
+        EXACT_SOUND.with(|exact| exact.set(true));
+        let result = f();
+        EXACT_SOUND.with(|exact| exact.set(false));
+        result
+    }
+
+    /// A xorshift that gives numbers below `below`, the same each time.
+    fn numbers(seed: u32) -> impl FnMut(u32) -> u32 {
+        let mut seed = seed;
+        move |below: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % below
+        }
+    }
+
+    fn assert_same_sound(fast: &Gb, exact: &Gb, what: &str) {
+        assert_eq!(fast.apu, exact.apu, "{what}");
+        assert_eq!(fast.apu_output, exact.apu_output, "{what}");
+        assert_eq!(fast.io_registers, exact.io_registers, "{what}");
+    }
+
+    #[test]
+    fn the_noise_counters_silent_steps_leave_what_every_step_does() {
+        let mut next = numbers(0x2545_F491);
+        let models = [Model::DmgB, Model::Mgb, Model::CgbC, Model::CgbE, Model::AgbA];
+        let mut silent = [0; 2];
+        for round in 0..100_000 {
+            let model = models[next(5) as usize];
+            let mut fast = console(model, [48000, 44100, 32768][next(3) as usize]);
+            fast.apu_write(IO_NR52, 0x80);
+            fast.io_registers[IO_NR42 as usize] = next(256) as u8;
+            fast.io_registers[IO_NR43 as usize] = next(256) as u8;
+            fast.apu.is_active[NOISE] = next(2) == 0;
+            fast.apu.samples[NOISE] = if next(2) == 0 { 0 } else { next(16) as u8 };
+            fast.apu.noise_counter_active = next(2) == 0;
+            fast.apu.noise_background_counter_active = next(4) != 0;
+            fast.apu.noise_feedback_latch = next(2) == 0;
+            fast.apu.pcm_mask = [0xFF, 0xFF];
+            fast.cgb_double_speed = model >= Model::Cgb0 && next(2) == 0;
+            let noise = &mut fast.apu.noise_channel;
+            noise.current_volume = if next(2) == 0 { 0 } else { next(16) as u8 };
+            noise.counter = next(0x4000) as u16;
+            noise.counter_countdown = next(64) as u8;
+            noise.lfsr = next(0x8000) as u16;
+            noise.narrow = next(2) == 0;
+            noise.current_lfsr_sample = next(2) == 0;
+            noise.did_step_counter = next(2) == 0;
+            let most = [4, 50, 400][next(3) as usize];
+            fast.apu.apu_cycles = 1 + next(most) as u16;
+            let counting =
+                fast.apu.noise_counter_active || fast.apu.noise_background_counter_active;
+            if counting && fast.noise_steps_are_silent() {
+                silent[fast.apu.is_active[NOISE] as usize] += 1;
+            }
+            let mut exact = fast.clone();
+            fast.apu_run(true);
+            exactly(|| exact.apu_run(true));
+            assert_same_sound(&fast, &exact, &format!("round {round}, {model:?}"));
+        }
+        assert!(silent[0] > 10_000 && silent[1] > 5_000, "{silent:?}");
+    }
+
+    #[test]
+    fn a_noise_channel_that_fades_out_makes_what_every_step_makes() {
+        for (round, model) in
+            [Model::DmgB, Model::CgbC, Model::CgbE, Model::AgbA, Model::Mgb].into_iter().enumerate()
+        {
+            let mut next = numbers(0x9E37_79B9u32.wrapping_mul(round as u32 + 1));
+            let mut fast = console(model, [48000, 44100, 32768][round % 3]);
+            fast.set_highpass_filter_mode(HighpassMode::Accurate);
+            let mut exact = fast.clone();
+            let both = |fast: &mut Gb, exact: &mut Gb, reg: u8, value: u8| {
+                fast.apu_write(reg, value);
+                exactly(|| exact.apu_write(reg, value));
+            };
+            both(&mut fast, &mut exact, IO_NR52, 0x80);
+            both(&mut fast, &mut exact, IO_NR50, 0x77);
+            both(&mut fast, &mut exact, IO_NR51, 0xFF);
+            let mut silent_steps = 0;
+            for step in 0..300_000 {
+                if step % 1000 == 0 {
+                    assert_same_sound(&fast, &exact, &format!("{model:?}, step {step}"));
+                    fast.apu_output.samples.clear();
+                    exact.apu_output.samples.clear();
+                }
+                match next(100_000) {
+                    // A note that fades out, sometimes with a length that runs out.
+                    0..=4 => {
+                        both(&mut fast, &mut exact, IO_NR41, next(64) as u8);
+                        both(&mut fast, &mut exact, IO_NR42, (next(16) << 4) as u8 | next(4) as u8);
+                        both(&mut fast, &mut exact, IO_NR43, next(256) as u8);
+                        let length = if next(2) == 0 { 0x40 } else { 0 };
+                        both(&mut fast, &mut exact, IO_NR44, 0x80 | length);
+                    }
+                    5..=40 => both(&mut fast, &mut exact, IO_NR43, next(256) as u8),
+                    41..=45 => both(&mut fast, &mut exact, IO_NR42, next(256) as u8),
+                    46 => both(&mut fast, &mut exact, IO_NR52, 0),
+                    47..=50 => both(&mut fast, &mut exact, IO_NR52, 0x80),
+                    51..=60 => both(&mut fast, &mut exact, IO_NR51, next(256) as u8),
+                    61..=200 => {
+                        let reg = [IO_NR52, IO_NR43, IO_NR42][next(3) as usize];
+                        assert_eq!(fast.apu_read(reg), exactly(|| exact.apu_read(reg)));
+                    }
+                    _ => {
+                        let ticks = 1 + next(20);
+                        if fast.noise_steps_are_silent() && fast.apu.noise_background_counter_active
+                        {
+                            silent_steps += 1;
+                        }
+                        advance(&mut fast, ticks, false);
+                        exactly(|| advance(&mut exact, ticks, false));
+                    }
+                }
+            }
+            // The AGB takes the shortcut only while the channel is off.
+            let least = if model == Model::AgbA { 3_000 } else { 30_000 };
+            assert!(silent_steps > least, "{model:?}: {silent_steps}");
+            assert_same_sound(&fast, &exact, &format!("{model:?}"));
+        }
     }
 }
