@@ -736,6 +736,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gbemu"
+version = "0.1.0"
+dependencies = [
+ "forge-app",
+ "gbemu-core",
+]
+
+[[package]]
 name = "gbemu-core"
 version = "0.1.0"
 dependencies = [

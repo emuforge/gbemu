@@ -1,0 +1,23 @@
+[package]
+name = "gbemu"
+description = "gbemu's standalone mode: what forge needs to know of the Game Boy and the Game Boy Color."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["activity"]
+# Android's entry point (`android_main`), for this app's own APK. A front end that links several
+# cores into one library has its own, and turns this off (`default-features = false`).
+activity = []
+
+[dependencies]
+forge-app = { git = "https://github.com/emuforge/forge", rev = "42a17923443732be0a3274acc9b04e621eda21a6" }
+gbemu-core = { path = "../../crates/gbemu-core" }
