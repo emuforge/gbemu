@@ -13,6 +13,108 @@ use crate::gb::*;
 use crate::model::*;
 use crate::timing::{gb_batchpoint, gb_sleep, gb_state_machine};
 
+#[cfg(test)]
+thread_local! {
+    /// Set by tests to run the exact code in place of the display's shortcuts.
+    static EXACT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    /// How many lines `render_line` drew with its shortcuts, for the tests.
+    static DRAWN: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
+/// Whether the display may take its shortcuts: always, except in a test that
+/// compares them with the exact code.
+#[inline(always)]
+fn shortcuts() -> bool {
+    #[cfg(test)]
+    return !EXACT.with(|exact| exact.get());
+    #[cfg(not(test))]
+    true
+}
+
+/// An object's pixel in a line that `render_line` draws at once. SameBoy's bit
+/// fields: pixel:2, priority:6, palette:3, bg_priority:1.
+#[derive(Clone, Copy, Default)]
+struct ObjectPixel {
+    /// Color, 0-3.
+    pixel: u8,
+    /// Object priority – 0 in DMG, OAM index in CGB.
+    priority: u8,
+    /// Palette, 0 - 7 (CGB); 0-1 in DMG (or just 0 for BG).
+    palette: u8,
+    /// BG priority bit.
+    bg_priority: bool,
+}
+
+/// For each byte of a tile's row, its pixels' bits 2 apart, from bit 7 at bit 0
+/// to bit 0 at bit 14: with the other byte's shifted left by one, pixel i of the
+/// row is bits 2i and 2i + 1.
+const SPREAD: [u16; 256] = {
+    let mut spread = [0u16; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut i = 0;
+        while i < 8 {
+            if byte & (0x80 >> i) != 0 {
+                spread[byte] |= 1 << (2 * i);
+            }
+            i += 1;
+        }
+        byte += 1;
+    }
+    spread
+};
+
+/// The colors of a line that `render_line` draws at once.
+struct LineColors<'a> {
+    /// `background_palettes_rgb[pixel + (attributes & 7) * 4]`, the pixel through
+    /// BGP outside CGB mode, at `[(attributes & 7) * 4 + the tile's pixel]`.
+    background: [u32; 32],
+    /// `object_palettes_rgb[pixel + palette * 4]`, the pixel through OBP0 or
+    /// OBP1 outside CGB mode, at `[palette * 4 + the object's pixel]`.
+    object: [u32; 32],
+    /// The objects' pixels, when there are any.
+    objects: Option<&'a [ObjectPixel; 160 + 16]>,
+    /// LCDC's BG enable bit.
+    bg_enabled: bool,
+}
+
+impl LineColors<'_> {
+    /// SameBoy's DO_PIXEL for `count` pixels from x: the tile's pixels are the
+    /// high bits of data0 and data1.
+    #[inline(always)]
+    fn draw(
+        &self,
+        line: &mut [u32; WIDTH as usize],
+        x: usize,
+        count: usize,
+        data0: u8,
+        data1: u8,
+        attributes: u8,
+    ) {
+        let colors = &self.background[(attributes & 7) as usize * 4..][..4];
+        let pixels = SPREAD[data0 as usize] | (SPREAD[data1 as usize] << 1);
+        let dots = &mut line[x..x + count];
+        let Some(objects) = self.objects else {
+            for (i, dot) in dots.iter_mut().enumerate() {
+                *dot = colors[((pixels >> (2 * i)) & 3) as usize];
+            }
+            return;
+        };
+        for (i, (dot, object)) in dots.iter_mut().zip(&objects[x + 8..]).enumerate() {
+            let pixel = (pixels >> (2 * i)) & 3;
+            *dot = if object.pixel != 0
+                && (pixel == 0
+                    || !(object.bg_priority || (attributes & 0x80) != 0)
+                    || !self.bg_enabled)
+            {
+                self.object[(object.palette * 4 + object.pixel) as usize]
+            } else {
+                colors[pixel as usize]
+            };
+        }
+    }
+}
+
 /// `MODE2_LENGTH`: OAM search, in cycles.
 pub(crate) const MODE2_LENGTH: u32 = 80;
 /// `LINE_LENGTH`: one line, in cycles.
@@ -665,6 +767,26 @@ impl Gb {
             return;
         }
 
+        self.add_object_if_on_line(index);
+    }
+
+    /// `add_object_from_index` while no OAM DMA is active and the CPU does not
+    /// block the PPU's reads of OAM: then `oam_read` is `oam[addr]`, as the DMA's
+    /// destination (0xA1) is outside 1..=0xA0, and neither early return applies.
+    #[inline(always)]
+    fn add_object_from_index_unblocked(&mut self, index: u32) {
+        self.mode2_y_bus = self.oam[index as usize * 4];
+        self.mode2_x_bus = self.oam[index as usize * 4 + 1];
+        if self.n_visible_objs == 10 {
+            return;
+        }
+        self.add_object_if_on_line(index);
+    }
+
+    /// The end of `add_object_from_index`: adds the object whose Y and X are on
+    /// the buses to the visible ones when it is on the current line.
+    #[inline(always)]
+    fn add_object_if_on_line(&mut self, index: u32) {
         let height_16 = (self.io_registers[IO_LCDC as usize] & LCDC_OBJ_SIZE) != 0;
         let y = self.mode2_y_bus as i32 - 16;
         let current_line = self.current_line as i32;
@@ -1197,7 +1319,24 @@ impl Gb {
 
     /// `render_line`: draws a whole line at once, for a mode 3 whose timing is
     /// known in advance (see `mode3_batching_length`).
+    ///
+    /// SameBoy's code, with the pixels that one tile's row gives drawn as one run.
+    /// Nothing else runs during the call, so the registers, VRAM and OAM it reads
+    /// stay as they are: the colors of the line's palettes are looked up once,
+    /// with BGP and OBP0/1 applied as SameBoy applies them to each pixel, and a run
+    /// ends at the pixel where SameBoy's check of each pixel would start the
+    /// window (WX - 7). A line without object pixels skips the mixing, which
+    /// would choose the background for each pixel. The tiles fetched, the window
+    /// and the state left are SameBoy's. [`Gb::render_line_exact`] is SameBoy's
+    /// code as it is, and a test compares the two.
     fn render_line(&mut self) {
+        #[cfg(test)]
+        if !shortcuts() {
+            self.render_line_exact();
+            return;
+        }
+        #[cfg(test)]
+        DRAWN.with(|drawn| drawn.set(drawn.get() + 1));
         if self.disable_rendering {
             return;
         }
@@ -1206,18 +1345,218 @@ impl Gb {
             return; // Corrupt save state
         }
 
-        // SameBoy's bit fields: pixel:2, priority:6, palette:3, bg_priority:1.
-        #[derive(Clone, Copy, Default)]
-        struct ObjectPixel {
-            /// Color, 0-3.
-            pixel: u8,
-            /// Object priority – 0 in DMG, OAM index in CGB.
-            priority: u8,
-            /// Palette, 0 - 7 (CGB); 0-1 in DMG (or just 0 for BG).
-            palette: u8,
-            /// BG priority bit.
-            bg_priority: bool,
+        // allocate extra to avoid per pixel checks; all empty unless objects are drawn
+        let mut object_buffer = [ObjectPixel::default(); 160 + 16];
+        let mut any_object = false;
+
+        if self.n_visible_objs != 0
+            && !self.objects_disabled
+            && (self.io_registers[IO_LCDC as usize] & LCDC_OBJ_EN) != 0
+        {
+            while self.n_visible_objs != 0 {
+                let object_index = self.visible_objs[self.n_visible_objs as usize - 1] as usize;
+                let priority: u32 =
+                    if self.object_priority == OBJECT_PRIORITY_X { 0 } else { object_index as u32 };
+                let object = Object {
+                    y: self.oam[object_index * 4],
+                    x: self.oam[object_index * 4 + 1],
+                    tile: self.oam[object_index * 4 + 2],
+                    flags: self.oam[object_index * 4 + 3],
+                };
+                self.n_visible_objs -= 1;
+
+                let line_address =
+                    self.get_object_line_address(object.y, object.tile, object.flags);
+                let mut data0 = self.vram[line_address as usize];
+                let mut data1 = self.vram[line_address as usize + 1];
+                if self.n_visible_objs == 0 {
+                    self.data_for_sel_glitch = data1;
+                }
+                if object.flags & 0x20 != 0 {
+                    data0 = flip(data0);
+                    data1 = flip(data1);
+                }
+
+                if object.x >= 168 {
+                    continue;
+                }
+                for p in &mut object_buffer[object.x as usize..object.x as usize + 8] {
+                    let pixel = (data0 >> 7) | ((data1 >> 7) << 1);
+                    data0 <<= 1;
+                    data1 <<= 1;
+                    if pixel != 0 && (p.pixel == 0 || priority < p.priority as u32) {
+                        any_object = true;
+                        p.pixel = pixel & 3;
+                        p.priority = (priority & 0x3F) as u8;
+
+                        if self.cgb_mode {
+                            p.palette = object.flags & 0x7;
+                        } else {
+                            p.palette = (object.flags & 0x10) >> 4;
+                        }
+                        p.bg_priority = object.flags & 0x80 != 0;
+                    }
+                }
+            }
         }
+
+        let lcdc = self.io_registers[IO_LCDC as usize];
+        let start = WIDTH as usize * self.current_line as usize;
+        let mut line = [0u32; WIDTH as usize];
+
+        // object_palettes_rgb[pixel + palette * 4], the pixel through OBP0 or
+        // OBP1 outside CGB mode, at [palette * 4 + the object's pixel].
+        let mut object_colors = [0u32; 32];
+        if any_object {
+            for palette in 0..if self.cgb_mode { 8 } else { 2 } {
+                for pixel in 0..4 {
+                    let mapped = if self.cgb_mode {
+                        pixel
+                    } else {
+                        (self.io_registers[(IO_OBP0 + palette) as usize] >> (pixel << 1)) & 3
+                    };
+                    object_colors[(palette * 4 + pixel) as usize] =
+                        self.object_palettes_rgb[(mapped + palette * 4) as usize];
+                }
+            }
+        }
+
+        if self.background_disabled || (!self.cgb_mode && (lcdc & LCDC_BG_EN) == 0) {
+            let bg = self.background_palettes_rgb
+                [if self.cgb_mode { 0 } else { (self.io_registers[IO_BGP as usize] & 3) as usize }];
+            for (dot, object) in line.iter_mut().zip(&object_buffer[8..]) {
+                *dot = if object.pixel != 0 {
+                    object_colors[(object.palette * 4 + object.pixel) as usize]
+                } else {
+                    bg
+                };
+            }
+            self.screen[start..start + WIDTH as usize].copy_from_slice(&line);
+            return;
+        }
+
+        // background_palettes_rgb[pixel + (attributes & 7) * 4], the pixel through
+        // BGP outside CGB mode, at [(attributes & 7) * 4 + the tile's pixel]. Only a
+        // CGB reads attributes.
+        let mut background_colors = [0u32; 32];
+        for palette in 0..if self.is_cgb() { 8 } else { 1 } {
+            for pixel in 0..4 {
+                let mapped = if self.cgb_mode {
+                    pixel
+                } else {
+                    (self.io_registers[IO_BGP as usize] >> (pixel << 1)) & 3
+                };
+                background_colors[(palette * 4 + pixel) as usize] =
+                    self.background_palettes_rgb[(mapped + palette * 4) as usize];
+            }
+        }
+        let colors = LineColors {
+            background: background_colors,
+            object: object_colors,
+            objects: if any_object { Some(&object_buffer) } else { None },
+            bg_enabled: (lcdc & LCDC_BG_EN) != 0,
+        };
+
+        let mut pixels: usize = 0;
+        let mut tile_x = self.io_registers[IO_SCX as usize] / 8;
+        let fractional_scroll = self.io_registers[IO_SCX as usize] & 7;
+        let mut map: u16 = if lcdc & LCDC_BG_MAP != 0 { 0x1C00 } else { 0x1800 };
+        let mut y = self.current_line.wrapping_add(self.io_registers[IO_SCY as usize]);
+        let mut attributes = 0;
+        let mut data0 = 0;
+        let mut data1 = 0;
+        self.get_tile_data(tile_x, y, map, &mut attributes, &mut data0, &mut data1);
+
+        // SameBoy checks before each pixel whether WX == pixels + 7.
+        let wx = self.io_registers[IO_WX as usize] as usize;
+        let mut window_at = if self.wy_triggered && (lcdc & LCDC_WIN_ENABLE) != 0 && wx >= 7 {
+            wx - 7
+        } else {
+            usize::MAX
+        };
+        // Draws up to `count` pixels of the tile's row, and stops before the one
+        // where the window starts: then it returns true (`goto activate_window`).
+        let run = |line: &mut [u32; WIDTH as usize],
+                   pixels: &mut usize,
+                   count: usize,
+                   window_at: usize,
+                   data0: u8,
+                   data1: u8,
+                   attributes: u8| {
+            let drawn = if (*pixels..*pixels + count).contains(&window_at) {
+                window_at - *pixels
+            } else {
+                count
+            };
+            colors.draw(line, *pixels, drawn, data0, data1, attributes);
+            *pixels += drawn;
+            drawn < count
+        };
+
+        // First 1-8 pixels
+        let mut activate_window = run(
+            &mut line,
+            &mut pixels,
+            8 - fractional_scroll as usize,
+            window_at,
+            data0 << fractional_scroll,
+            data1 << fractional_scroll,
+            attributes,
+        );
+        loop {
+            if activate_window {
+                // activate_window:
+                activate_window = false;
+                window_at = usize::MAX;
+                map = if lcdc & LCDC_WIN_MAP != 0 { 0x1C00 } else { 0x1800 };
+                tile_x = 0xFF; // -1
+                self.window_y = self.window_y.wrapping_add(1);
+                y = self.window_y;
+            }
+            tile_x = tile_x.wrapping_add(1);
+
+            while pixels < 160 - 8 {
+                self.get_tile_data(tile_x, y, map, &mut attributes, &mut data0, &mut data1);
+                if run(&mut line, &mut pixels, 8, window_at, data0, data1, attributes) {
+                    activate_window = true;
+                    break;
+                }
+                tile_x = tile_x.wrapping_add(1);
+            }
+            if activate_window {
+                continue;
+            }
+
+            self.fetcher_state = ((160 - pixels) & 7) as u8;
+            self.get_tile_data(tile_x, y, map, &mut attributes, &mut data0, &mut data1);
+            let rest = 160 - pixels;
+            if run(&mut line, &mut pixels, rest, window_at, data0, data1, attributes) {
+                activate_window = true;
+                continue;
+            }
+            break;
+        }
+        tile_x = tile_x.wrapping_add(1);
+
+        let mut data0 = 0;
+        let mut data1 = 0;
+        self.get_tile_data(tile_x, y, map, &mut attributes, &mut data0, &mut data1);
+        self.current_tile_data = [data0, data1];
+        self.screen[start..start + WIDTH as usize].copy_from_slice(&line);
+    }
+
+    /// SameBoy's `render_line` as it is, which [`Gb::render_line`] draws faster;
+    /// for the test that compares the two.
+    #[cfg(test)]
+    fn render_line_exact(&mut self) {
+        if self.disable_rendering {
+            return;
+        }
+        // gb->screen is never NULL here.
+        if self.current_line > 144 {
+            return; // Corrupt save state
+        }
+
         // allocate extra to avoid per pixel checks; all empty unless objects are drawn
         let mut object_buffer = [ObjectPixel::default(); 160 + 16];
 
@@ -1474,6 +1813,51 @@ impl Gb {
         0
     }
 
+    /// What the OAM search does at its 37th object.
+    #[inline(always)]
+    fn oam_search_at_37(&mut self) {
+        self.vram_read_blocked = !self.is_cgb();
+        self.vram_write_blocked = false;
+        self.cgb_palettes_blocked = false;
+        self.oam_write_blocked = self.is_cgb();
+    }
+
+    /// Mode 3 after the window's check (arm 109): a pixel inserted where the
+    /// window starts, and the objects that are passed.
+    #[inline(always)]
+    fn mode3_after_window(&mut self) {
+        if self.io_registers[IO_WX as usize] == self.position_in_line.wrapping_add(7)
+            && (!self.is_cgb() || self.io_registers[IO_WX as usize] == 0)
+            && self.wx_triggered
+            && !self.window_is_being_fetched
+            && self.fetcher_state == FETCHER_GET_TILE_T1
+            && self.bg_fifo.size == 8
+        {
+            // Insert a pixel right at the FIFO's end
+            self.insert_bg_pixel = true;
+        }
+
+        /* Handle objects */
+        /* When the object enabled bit is off, this proccess is skipped entirely on the DMG, but not on the CGB.
+        On the CGB, this bit is checked only when the pixel is actually popped from the FIFO. */
+
+        while self.n_visible_objs != 0
+            && self.objects_x[self.n_visible_objs as usize - 1] < self.x_for_object_match()
+        {
+            self.n_visible_objs -= 1;
+        }
+
+        self.during_object_fetch = true;
+    }
+
+    /// Whether an object is fetched here (arm 110).
+    #[inline(always)]
+    fn mode3_object_here(&mut self) -> bool {
+        self.n_visible_objs != 0
+            && (self.io_registers[IO_LCDC as usize] & LCDC_OBJ_EN != 0 || self.is_cgb())
+            && self.objects_x[self.n_visible_objs as usize - 1] == self.x_for_object_match()
+    }
+
     /// `x_for_object_match`.
     fn x_for_object_match(&mut self) -> u8 {
         let ret = self.position_in_line.wrapping_add(8);
@@ -1527,9 +1911,18 @@ impl Gb {
     /// same order: no WY check is scheduled (so the first `if` changes nothing), the
     /// line does not end within the cycles, no delayed hblank interrupt is pending,
     /// the console is not stopped, and the state machine's `GB_STATE_MACHINE` would
-    /// return.
+    /// return, or it would go on at a batch point that returns at once.
+    ///
+    /// The batch points are states 5 (the OAM search, `GB_BATCHPOINT(..., 5, 80)`)
+    /// and 3 (mode 3 drawn at once, `GB_BATCHPOINT(..., 3,
+    /// mode3_batching_length)`); no `GB_SLEEP` stores either. Entered at one, the
+    /// state machine's first statement is the batch point, which stores the same
+    /// state and returns when batching is allowed (`!force`, as the WY check that
+    /// could set `force` is not scheduled) and the cycles are fewer than it waits
+    /// for. Then the whole call has only added the cycles, as here.
     #[inline(always)]
     pub(crate) fn display_run(&mut self, cycles: u32, force: bool) {
+        let display_cycles = self.display_cycles.wrapping_add(cycles as i32);
         if self.wy_check_scheduled
             || ((self.io_registers[IO_LCDC as usize] & LCDC_ENABLE) != 0
                 && ((self.cycles_for_line as u32 * 2)
@@ -1538,7 +1931,14 @@ impl Gb {
                     > (LINE_LENGTH * 2) as i32)
             || self.delayed_glitch_hblank_interrupt
             || self.stopped
-            || self.display_cycles.wrapping_add(cycles as i32) > 0
+            || (display_cycles > 0
+                && (force
+                    || display_cycles
+                        >= match self.display_state {
+                            5 => 80 * 2,
+                            3 => self.mode3_batching_length as i32 * 2,
+                            _ => 1,
+                        }))
         {
             self.display_run_full(cycles, force);
             return;
@@ -1552,7 +1952,7 @@ impl Gb {
         } else {
             self.frame_repeat_countdown = 0;
         }
-        self.display_cycles = self.display_cycles.wrapping_add(cycles as i32);
+        self.display_cycles = display_cycles;
     }
 
     /// `GB_display_run`, all of it: see [`Gb::display_run`].
@@ -1843,6 +2243,42 @@ impl Gb {
                     label = 105;
                 }
                 105 => {
+                    if self.oam_search_index < 40
+                        && !self.is_dma_active()
+                        && !self.oam_ppu_blocked
+                        && shortcuts()
+                    {
+                        // The loop below as one loop, while nothing blocks the
+                        // PPU's reads of OAM. Only the display runs in this call,
+                        // and it sets neither the DMA nor oam_ppu_blocked.
+                        let cgb = self.is_cgb();
+                        loop {
+                            let index = self.oam_search_index as u32;
+                            if cgb {
+                                self.add_object_from_index_unblocked(index);
+                            }
+                            // GB_SLEEP(gb, display, 8, 2)
+                            self.display_cycles = self.display_cycles.wrapping_sub(4);
+                            if self.display_cycles <= 0 {
+                                self.display_state = 8;
+                                return;
+                            }
+                            if !cgb {
+                                self.add_object_from_index_unblocked(index);
+                                self.accessed_oam_row =
+                                    (self.oam_search_index & !1).wrapping_mul(4).wrapping_add(8);
+                            }
+                            if self.oam_search_index == 37 {
+                                self.oam_search_at_37();
+                            }
+                            self.oam_search_index = self.oam_search_index.wrapping_add(1);
+                            if self.oam_search_index >= 40 {
+                                break;
+                            }
+                        }
+                        label = 107;
+                        continue;
+                    }
                     if self.oam_search_index < 40 {
                         if self.is_cgb() {
                             self.add_object_from_index(self.oam_search_index as u32);
@@ -1859,10 +2295,7 @@ impl Gb {
                             (self.oam_search_index & !1).wrapping_mul(4).wrapping_add(8);
                     }
                     if self.oam_search_index == 37 {
-                        self.vram_read_blocked = !self.is_cgb();
-                        self.vram_write_blocked = false;
-                        self.cgb_palettes_blocked = false;
-                        self.oam_write_blocked = self.is_cgb();
+                        self.oam_search_at_37();
                     }
                     label = 106;
                 }
@@ -2021,41 +2454,11 @@ impl Gb {
                     label = 109;
                 }
                 109 => {
-                    if self.io_registers[IO_WX as usize] == self.position_in_line.wrapping_add(7)
-                        && (!self.is_cgb() || self.io_registers[IO_WX as usize] == 0)
-                        && self.wx_triggered
-                        && !self.window_is_being_fetched
-                        && self.fetcher_state == FETCHER_GET_TILE_T1
-                        && self.bg_fifo.size == 8
-                    {
-                        // Insert a pixel right at the FIFO's end
-                        self.insert_bg_pixel = true;
-                    }
-
-                    /* Handle objects */
-                    /* When the object enabled bit is off, this proccess is skipped entirely on the DMG, but not on the CGB.
-                    On the CGB, this bit is checked only when the pixel is actually popped from the FIFO. */
-
-                    while self.n_visible_objs != 0
-                        && self.objects_x[self.n_visible_objs as usize - 1]
-                            < self.x_for_object_match()
-                    {
-                        self.n_visible_objs -= 1;
-                    }
-
-                    self.during_object_fetch = true;
+                    self.mode3_after_window();
                     label = 110;
                 }
                 110 => {
-                    if self.n_visible_objs != 0
-                        && (self.io_registers[IO_LCDC as usize] & LCDC_OBJ_EN != 0 || self.is_cgb())
-                        && self.objects_x[self.n_visible_objs as usize - 1]
-                            == self.x_for_object_match()
-                    {
-                        label = 111;
-                    } else {
-                        label = 113;
-                    }
+                    label = if self.mode3_object_here() { 111 } else { 113 };
                 }
                 111 => {
                     if self.fetcher_state < FETCHER_GET_TILE_DATA_HIGH_T2
@@ -2160,6 +2563,61 @@ impl Gb {
                     label = 110;
                 }
                 113 => {
+                    if shortcuts() {
+                        // Arms 113, 21, 108, 109 and 110 in one loop, for as long
+                        // as they go from one to the next: the same statements in
+                        // the same order. At the head of 108 when the window may
+                        // start, and of 111 when an object is here, the loop gives
+                        // the arm to the state machine before running any of it.
+                        loop {
+                            // abort_fetching_object:
+                            self.object_fetch_aborted = false;
+                            self.during_object_fetch = false;
+
+                            self.render_pixel_if_possible();
+                            self.advance_fetcher_state_machine(&mut cycles);
+                            if self.position_in_line == 160 {
+                                label = 114;
+                                break;
+                            }
+
+                            self.cycles_for_line = self.cycles_for_line.wrapping_add(1);
+                            // GB_SLEEP(gb, display, 21, 1)
+                            self.display_cycles = self.display_cycles.wrapping_sub(2);
+                            if self.display_cycles <= 0 {
+                                self.display_state = 21;
+                                return;
+                            }
+
+                            // 21
+                            if self.wx_166_interrupt_glitch {
+                                self.mode_for_interrupt = 0;
+                                self.stat_update();
+                            }
+
+                            // 108
+                            if !self.wy_just_checked
+                                && !self.wx_triggered
+                                && self.wy_triggered
+                                && (self.io_registers[IO_LCDC as usize] & LCDC_WIN_ENABLE) != 0
+                            {
+                                label = 108;
+                                break;
+                            }
+                            self.wx_166_interrupt_glitch = false;
+                            self.wy_just_checked = false;
+
+                            // 109
+                            self.mode3_after_window();
+
+                            // 110
+                            if self.mode3_object_here() {
+                                label = 111;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     // abort_fetching_object:
                     self.object_fetch_aborted = false;
                     self.during_object_fetch = false;
@@ -3057,16 +3515,35 @@ mod tests {
     /// the same state and show the same picture. Returns how many of the checks
     /// started where the PPU sleeps through the cycles, the case that
     /// `display_run` shortens.
-    fn display_run_matches_display_run_full(model: Model, boot: &[u8], steps: u32) -> u32 {
+    fn display_run_matches_display_run_full(model: Model, boot: &[u8], steps: u32) -> (u32, u32) {
         let mut gb = Gb::init(model);
         gb.load_boot_rom_from_buffer(boot);
         gb.reset();
-        let mut sleeping = 0;
+        let (mut sleeping, mut waiting) = (0, 0);
         for step in 0..steps {
             if step % 61 == 0 {
-                for (cycles, force) in [(0, true), (4, false), (8, false), (24, false)] {
-                    if gb.display_cycles.wrapping_add(cycles as i32) <= 0 {
+                // Fixed amounts, and those that end just before, at and just after
+                // the time when the state machine acts.
+                let wait = match gb.display_state {
+                    5 => 160,
+                    3 => gb.mode3_batching_length as i32 * 2,
+                    _ => 1,
+                };
+                let edge = wait.wrapping_sub(gb.display_cycles) as u32;
+                let edges = [edge.wrapping_sub(1), edge, edge.wrapping_add(1)];
+                let mut calls = vec![(0, true), (4, false), (8, false), (24, false), (64, false)];
+                calls.extend(edges.iter().filter(|&&c| c < 1000).map(|&c| (c, false)));
+                calls.extend(edges.iter().filter(|&&c| c < 1000).map(|&c| (c, true)));
+                for (cycles, force) in calls {
+                    let after = gb.display_cycles.wrapping_add(cycles as i32);
+                    if after <= 0 {
                         sleeping += 1;
+                    } else if !force
+                        && ((gb.display_state == 5 && after < 160)
+                            || (gb.display_state == 3
+                                && after < gb.mode3_batching_length as i32 * 2))
+                    {
+                        waiting += 1;
                     }
                     let mut short = gb.clone();
                     let mut full = gb.clone();
@@ -3081,20 +3558,139 @@ mod tests {
             }
             gb.cpu_run();
         }
-        sleeping
+        (sleeping, waiting)
     }
 
     #[test]
     fn display_run_leaves_what_display_run_full_leaves_on_a_dmg() {
-        let sleeping =
+        let (sleeping, waiting) =
             display_run_matches_display_run_full(Model::DmgB, &crate::boot::DMG, 300_000);
         assert!(sleeping > 1000, "only {sleeping} checks while the PPU sleeps");
+        assert!(waiting > 1000, "only {waiting} checks while it waits at a batch point");
     }
 
     #[test]
     fn display_run_leaves_what_display_run_full_leaves_on_a_cgb() {
-        let sleeping =
+        let (sleeping, waiting) =
             display_run_matches_display_run_full(Model::CgbE, &crate::boot::CGB, 300_000);
         assert!(sleeping > 1000, "only {sleeping} checks while the PPU sleeps");
+        assert!(waiting > 1000, "only {waiting} checks while it waits at a batch point");
+    }
+
+    /// A small random number generator for the tests.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) as u32
+        }
+    }
+
+    /// Puts random objects, tiles, maps and registers of the picture into `gb`, as
+    /// a game could have them: objects mostly near the lines and often crowded on
+    /// a few, the window mostly on
+    /// the screen, sometimes the STAT interrupts that end mode 3's batching.
+    fn scramble(gb: &mut Gb, rng: &mut Lcg) {
+        // Every other time, most objects near one line, so that lines have 10.
+        let band = if rng.next().is_multiple_of(2) { Some(rng.next() % 160) } else { None };
+        for (i, byte) in gb.oam.iter_mut().enumerate().take(0xA0) {
+            *byte = match (i % 4, band) {
+                (0, Some(band)) if !rng.next().is_multiple_of(4) => (band + rng.next() % 24) as u8,
+                (0, _) => (rng.next() % 180) as u8,
+                _ => rng.next() as u8,
+            };
+        }
+        for _ in 0..512 {
+            let i = rng.next() as usize % gb.vram.len();
+            gb.vram[i] = rng.next() as u8;
+        }
+        // Through the bus, as the LCD has to be on.
+        gb.write_memory(0xFF00 | IO_LCDC as u16, LCDC_ENABLE | rng.next() as u8);
+        for register in [IO_SCX, IO_SCY, IO_BGP, IO_OBP0, IO_OBP1] {
+            gb.io_registers[register as usize] = rng.next() as u8;
+        }
+        gb.io_registers[IO_WY as usize] = (rng.next() % 160) as u8;
+        gb.io_registers[IO_WX as usize] =
+            if rng.next().is_multiple_of(4) { 166 } else { (rng.next() % 176) as u8 };
+        gb.io_registers[IO_STAT as usize] =
+            (gb.io_registers[IO_STAT as usize] & 7) | (rng.next() as u8 & 0x78);
+        gb.interrupt_enable = rng.next() as u8;
+        for color in gb.background_palettes_rgb.iter_mut().chain(&mut gb.object_palettes_rgb) {
+            *color = rng.next();
+        }
+        if gb.is_cgb() {
+            gb.cgb_mode = rng.next().is_multiple_of(2);
+        }
+        gb.object_priority = (rng.next() % 2) as u8;
+        gb.objects_disabled = rng.next().is_multiple_of(8);
+        gb.background_disabled = rng.next().is_multiple_of(8);
+    }
+
+    /// Runs the display of a console whose LCD is on, with a random picture that
+    /// changes every 600 steps, in steps of up to 32 cycles as the CPU gives them,
+    /// some forced, and now and then a check of WY scheduled. At every 7th step, and every step in the OAM search or at a
+    /// batch point, it runs the display from there twice, with its shortcuts and
+    /// with the exact code, in the same 8 calls, and compares the saved state and
+    /// the picture after each. Returns how many checks started in the OAM search
+    /// (states 5 and 8), how many with objects on the line, and how many lines
+    /// were drawn at once.
+    fn shortcuts_match_the_exact_code(model: Model, steps: u32, seed: u64) -> (u32, u32, u32) {
+        let mut gb = Gb::init(model);
+        gb.reset();
+        let mut rng = Lcg(seed);
+        let (mut in_search, mut with_objects) = (0, 0);
+        DRAWN.with(|drawn| drawn.set(0));
+        for step in 0..steps {
+            if step % 600 == 0 {
+                scramble(&mut gb, &mut rng);
+            }
+            let searching = matches!(gb.display_state, 5 | 8);
+            if step % 7 == 0 || searching || gb.display_state == 3 {
+                in_search += searching as u32;
+                with_objects += (gb.n_visible_objs != 0) as u32;
+                let mut fast = gb.clone();
+                let mut exact = gb.clone();
+                for call in 0..8 {
+                    let cycles = rng.next() % 33;
+                    let force = rng.next().is_multiple_of(16);
+                    fast.display_run_full(cycles, force);
+                    EXACT.with(|e| e.set(true));
+                    exact.display_run_full(cycles, force);
+                    EXACT.with(|e| e.set(false));
+                    let (mut a, mut b) = (String::new(), String::new());
+                    fast.write_saved_fields(&mut a);
+                    exact.write_saved_fields(&mut b);
+                    assert!(a == b, "step {step}, call {call}: the saved state differs");
+                    assert!(
+                        fast.screen == exact.screen,
+                        "step {step}, call {call}: the picture differs"
+                    );
+                }
+            }
+            // As a write to WY or LCDC would.
+            if rng.next().is_multiple_of(256) {
+                gb.wy_check_scheduled = true;
+            }
+            gb.display_run(rng.next() % 33, rng.next().is_multiple_of(64));
+        }
+        (in_search, with_objects, DRAWN.with(|drawn| drawn.get()))
+    }
+
+    #[test]
+    fn the_display_s_shortcuts_leave_what_the_exact_code_leaves_on_a_dmg() {
+        let (in_search, with_objects, drawn) =
+            shortcuts_match_the_exact_code(Model::DmgB, 30_000, 1);
+        assert!(drawn > 1000, "only {drawn} lines drawn at once");
+        assert!(in_search > 1000, "only {in_search} checks in the OAM search");
+        assert!(with_objects > 1000, "only {with_objects} checks with objects");
+    }
+
+    #[test]
+    fn the_display_s_shortcuts_leave_what_the_exact_code_leaves_on_a_cgb() {
+        let (in_search, with_objects, drawn) =
+            shortcuts_match_the_exact_code(Model::CgbE, 30_000, 2);
+        assert!(drawn > 1000, "only {drawn} lines drawn at once");
+        assert!(in_search > 1000, "only {in_search} checks in the OAM search");
+        assert!(with_objects > 1000, "only {with_objects} checks with objects");
     }
 }
