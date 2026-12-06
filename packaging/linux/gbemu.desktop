@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=gbemu
+Comment=Game Boy and Game Boy Color emulator
+Exec=gbemu %f
+Icon=gbemu
+Terminal=false
+Categories=Game;Emulator;
