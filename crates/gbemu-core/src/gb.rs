@@ -1265,6 +1265,8 @@ impl Gb {
                 break;
             }
         }
+        /* The state and the samples of the frame are seen now. */
+        self.apu_catch_up_wave();
         /* / 2 because we use 8MHz units */
         self.cycles_since_last_sync.wrapping_mul(1_000_000_000) / 2 / self.get_clock_rate() as u64
     }

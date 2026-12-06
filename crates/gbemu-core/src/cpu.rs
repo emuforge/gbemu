@@ -606,7 +606,10 @@ impl Gb {
 
     fn nop(&mut self, opcode: u8) {}
 
-    fn enter_stop_mode(&mut self) {
+    pub(crate) fn enter_stop_mode(&mut self) {
+        /* The cycles that wait run before STOP, as a DMG's APU does not step its
+        channels while stopped. */
+        self.apu_catch_up_wave();
         self.bus_write_memory(0xFF00 + IO_DIV as u16, 0);
         if !self.ime {
             // TODO: I don't trust this if,

@@ -1118,6 +1118,61 @@ impl Gb {
         self.io_registers[IO_WAV_START as usize + (self.address_bus & 0xF) as usize]
     }
 
+    /// Runs the cycles that `apu_run(false)` left in `apu.apu_cycles` while the
+    /// wave channel plays, where SameBoy runs them at once.
+    ///
+    /// SameBoy's `GB_apu_run` runs at every step while the wave channel is on and
+    /// pulsed. When it is not playing (on a CGB-E or older), each read of a
+    /// sample takes the byte at the CPU's address bus, and one that falls on the
+    /// end of a run waits for the next run, so the steps matter; that stays.
+    /// While it plays, its fetches read wave RAM at their own index, and one run
+    /// of a+b cycles does what a run of a and then one of b do, as long as nothing
+    /// renders in between and nothing outside the APU changes what it reads:
+    /// - Every count (sample countdowns, `lf_div`, the noise counter, the noise
+    ///   channel's alignment) moves by the same total, and each tick falls on the
+    ///   same cycle whether a run ends before it or not. Flags that a tick sets
+    ///   and a write clears (`did_tick`, `did_step_counter`) are set either way.
+    /// - The phase of each sample is `sample_fraction` plus
+    ///   `sample_fraction_multiply(offset)`, and that is linear in the cycles
+    ///   (`quick_fraction_multiply_cache[i]` is `[0] * (i + 1)`, wrapping), so it
+    ///   is the same whether the cycles before it were run or are in the offset.
+    ///   Each channel has its own `band_limited`, so the order between channels
+    ///   does not matter.
+    /// - `wave_form_just_read`, `just_reloaded`, `countdown_reloaded` and the bits
+    ///   that a run clears in `pcm_mask` say only whether a tick fell on the
+    ///   last cycle of the last run. That run ends now in both ways: `pcm_mask`
+    ///   is set again at each `advance_cycles`, and everything that reads these
+    ///   runs the APU first.
+    /// - The other conditions of `apu_run` stay: a render, a run longer than
+    ///   `max_cycles_per_sample`, the sweep and channel 1's restart hold, a read
+    ///   bugged by a step, and the DMG's delayed start of channel 4 (which splits
+    ///   the run and can render at its own time) still run at the same steps as
+    ///   SameBoy, with the cycles that waited, so renders fall where they did.
+    ///
+    /// What can see the APU, or change what it reads, runs it first: reads and
+    /// writes of NR10 to the end of wave RAM (`apu_read`, `apu_write`), PCM12
+    /// and PCM34, the DIV-APU events (and so writes of DIV), and the envelope
+    /// tick. What remains is called here: the end of each frame (`run_frame`),
+    /// after which the state and the samples are seen, and STOP on a DMG, where
+    /// `apu_run` stops stepping the channels while `stopped` is set. Nothing else
+    /// that a run reads changes between steps: NR50, NR51 and the DACs are
+    /// written through `apu_write`, the model only at a reset, and
+    /// `cgb_double_speed` only decides a bit of `pcm_mask` for a tick on the last
+    /// cycle, which is now in both ways.
+    ///
+    /// Cycles wait only while `enable` and `pulsed` hold (they change only in
+    /// `apu_write`, after a run), and SameBoy leaves no cycles waiting then, so
+    /// this runs exactly the cycles that it would have run.
+    pub(crate) fn apu_catch_up_wave(&mut self) {
+        if self.apu.apu_cycles != 0
+            && self.model <= Model::CgbE
+            && self.apu.wave_channel.enable
+            && self.apu.wave_channel.pulsed
+        {
+            self.apu_run(true);
+        }
+    }
+
     /// `GB_apu_run`: runs the APU for the cycles in `apu.apu_cycles`. Unless
     /// `force` is set, it waits until something has to be done.
     pub(crate) fn apu_run(&mut self, force: bool) {
@@ -1139,8 +1194,13 @@ impl Gb {
                     || self.apu.square_sweep_calculate_countdown_reload_timer != 0)
                 || (self.model <= Model::CgbE
                     && (self.apu.wave_channel.bugged_read_countdown != 0
-                        || (self.apu.wave_channel.enable && self.apu.wave_channel.pulsed)))
+                        || (self.apu.wave_channel.enable
+                            && self.apu.wave_channel.pulsed
+                            && (!self.apu.is_active[WAVE]
+                                || self.apu.noise_channel.dmg_delayed_start != 0))))
             {
+                /* SameBoy also runs at once while the wave channel plays; here that
+                waits for `apu_catch_up_wave`. */
                 force = true;
             }
             if !force {
@@ -3226,6 +3286,156 @@ mod tests {
             assert!(highest - lowest > 100, "{model:?}: {lowest} to {highest}");
             assert!(samples.iter().all(|s| s.left == s.right), "{model:?}");
         }
+    }
+
+    /// One `GB_advance_cycles` of `ticks` times 4 clocks at single speed, as
+    /// `run` does them. `exact` runs the APU as SameBoy does, at every step while
+    /// the wave channel is on and pulsed; otherwise the cycles wait for
+    /// `apu_catch_up_wave` or for something else that runs the APU.
+    fn advance(gb: &mut Gb, ticks: u32, exact: bool) {
+        gb.apu.pcm_mask = [0xFF, 0xFF];
+        for _ in 0..ticks {
+            let old = gb.div_counter;
+            let new = old.wrapping_add(4);
+            if old & !new & 0x1000 != 0 {
+                gb.apu_div_event();
+            } else if !old & new & 0x1000 != 0 {
+                gb.apu_div_secondary_event();
+            }
+            gb.div_counter = new;
+            gb.apu.apu_cycles += 2;
+            gb.apu_output.sample_cycles += (gb.apu_output.sample_rate << 1) << 1;
+            if gb.apu.pending_envelope_tick {
+                gb.apu_delayed_envelope_tick();
+            }
+        }
+        let wave_on = gb.apu.wave_channel.enable && gb.apu.wave_channel.pulsed;
+        gb.apu_run(exact && wave_on && gb.model <= Model::CgbE);
+    }
+
+    #[test]
+    fn a_playing_wave_channel_that_runs_later_leaves_what_running_at_every_step_does() {
+        for (round, model) in [Model::DmgB, Model::CgbC, Model::CgbE, Model::DmgB, Model::CgbE]
+            .into_iter()
+            .enumerate()
+        {
+            let mut seed = 0x9E37_79B9u32.wrapping_mul(round as u32 + 1);
+            let mut next = move |below: u32| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed % below
+            };
+            let rate = [48000, 44100, 32768][round % 3];
+            let mut lazy = console(model, rate);
+            lazy.set_highpass_filter_mode(HighpassMode::Accurate);
+            lazy.apu_write(IO_NR52, 0x80);
+            for reg in IO_WAV_START..=IO_WAV_END {
+                lazy.io_registers[reg as usize] = next(256) as u8;
+            }
+            let mut exact = lazy.clone();
+            let both = |lazy: &mut Gb, exact: &mut Gb, reg: u8, value: u8| {
+                lazy.apu_write(reg, value);
+                exact.apu_write(reg, value);
+            };
+            both(&mut lazy, &mut exact, IO_NR50, 0x77);
+            both(&mut lazy, &mut exact, IO_NR51, next(256) as u8);
+            both(&mut lazy, &mut exact, IO_NR11, 0x80);
+            both(&mut lazy, &mut exact, IO_NR12, 0xF3);
+            both(&mut lazy, &mut exact, IO_NR14, 0x87);
+            both(&mut lazy, &mut exact, IO_NR42, 0xA3);
+            both(&mut lazy, &mut exact, IO_NR43, 0x25);
+            both(&mut lazy, &mut exact, IO_NR44, 0x80);
+            let (mut waited, mut stopped_by_length) = (0, 0);
+            for _ in 0..200_000 {
+                match next(100_000) {
+                    // Retrigger the wave channel, often with a length that runs out.
+                    0 => both(&mut lazy, &mut exact, IO_NR30, 0),
+                    1..=10 => {
+                        both(&mut lazy, &mut exact, IO_NR30, 0x80);
+                        both(&mut lazy, &mut exact, IO_NR31, 0xFC | next(4) as u8);
+                        both(&mut lazy, &mut exact, IO_NR32, 0x20 << next(3));
+                        both(&mut lazy, &mut exact, IO_NR33, next(256) as u8);
+                        let length = if next(3) == 0 { 0 } else { 0x40 };
+                        both(&mut lazy, &mut exact, IO_NR34, 0x80 | length | next(8) as u8);
+                    }
+                    11..=100 => {
+                        let reg = IO_WAV_START + next(16) as u8;
+                        both(&mut lazy, &mut exact, reg, next(256) as u8);
+                    }
+                    101..=250 => {
+                        let reg =
+                            [IO_WAV_START + next(16) as u8, IO_NR52, IO_NR51][next(3) as usize];
+                        assert_eq!(lazy.apu_read(reg), exact.apu_read(reg), "{model:?} {reg:02x}");
+                    }
+                    251..=275 => both(&mut lazy, &mut exact, IO_NR51, next(256) as u8),
+                    276..=300 => both(&mut lazy, &mut exact, IO_NR13, next(256) as u8),
+                    301..=400 => {
+                        // PCM12 and PCM34 run the APU and read pcm_mask.
+                        lazy.apu_run(true);
+                        exact.apu_run(true);
+                        assert_eq!(lazy.apu, exact.apu, "{model:?}");
+                    }
+                    401..=420 => both(&mut lazy, &mut exact, IO_NR44, 0x80),
+                    _ => {
+                        // The CPU's address bus, which a wave channel that does not play reads.
+                        let bus = 0xFF00 | next(256) as u16;
+                        lazy.address_bus = bus;
+                        exact.address_bus = bus;
+                        let ticks = 1 + next(3);
+                        advance(&mut lazy, ticks, false);
+                        advance(&mut exact, ticks, true);
+                        if lazy.apu.apu_cycles != exact.apu.apu_cycles {
+                            waited += 1;
+                        }
+                        let wave = &exact.apu.wave_channel;
+                        if wave.enable && wave.pulsed && !exact.apu.is_active[WAVE] {
+                            stopped_by_length += 1;
+                        }
+                    }
+                }
+            }
+            lazy.apu_catch_up_wave();
+            assert!(waited > 10_000, "{model:?}: the wave channel rarely played");
+            assert!(stopped_by_length > 10_000, "{model:?}: its length rarely ran out");
+            assert_eq!(lazy.apu, exact.apu, "{model:?}");
+            assert_eq!(lazy.apu_output, exact.apu_output, "{model:?}");
+            assert_eq!(lazy.io_registers, exact.io_registers, "{model:?}");
+        }
+    }
+
+    #[test]
+    fn a_dmg_that_stops_while_its_wave_channel_plays_runs_the_cycles_before_stop_first() {
+        let mut lazy = console(Model::DmgB, 48000);
+        lazy.apu_write(IO_NR52, 0x80);
+        lazy.apu_write(IO_NR50, 0x77);
+        lazy.apu_write(IO_NR51, 0xFF);
+        for reg in IO_WAV_START..=IO_WAV_END {
+            lazy.io_registers[reg as usize] = reg.wrapping_mul(0x37);
+        }
+        lazy.apu_write(IO_NR30, 0x80);
+        lazy.apu_write(IO_NR32, 0x20);
+        lazy.apu_write(IO_NR33, 0xF0);
+        lazy.apu_write(IO_NR34, 0x87);
+        let mut exact = lazy.clone();
+        for _ in 0..3 {
+            advance(&mut lazy, 1, false);
+            advance(&mut exact, 1, true);
+        }
+        assert_ne!(lazy.apu.apu_cycles, 0);
+        for gb in [&mut lazy, &mut exact] {
+            gb.enter_stop_mode();
+            // What `timers_run` and `GB_advance_cycles` do for the APU while a DMG
+            // is stopped: no APU cycles, but the samples go on.
+            for _ in 0..100 {
+                gb.apu.pcm_mask = [0xFF, 0xFF];
+                gb.apu_output.sample_cycles += (gb.apu_output.sample_rate << 1) << 1;
+                gb.apu_run(false);
+            }
+        }
+        lazy.apu_catch_up_wave();
+        assert_eq!(lazy.apu, exact.apu);
+        assert_eq!(lazy.apu_output, exact.apu_output);
     }
 
     #[test]
