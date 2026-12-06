@@ -1235,7 +1235,9 @@ impl Gb {
     }
 
     /// `GB_run`: runs one CPU step (an instruction, or an interrupt, halt or stop
-    /// step) and returns the cycles it took, in 8 MHz units.
+    /// step) and returns the cycles it took, in 8 MHz units. Unlike SameBoy's, a
+    /// halt step can first run the halted steps before it in which nothing can
+    /// happen (`halt_quiet_steps`), and its cycles count with it.
     pub(crate) fn run(&mut self) -> u32 {
         self.vblank_just_occured = false;
 

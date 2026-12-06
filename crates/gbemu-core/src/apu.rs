@@ -1181,9 +1181,17 @@ impl Gb {
         ((cycles as u32).wrapping_add(self.apu_output.cycles_since_render)
             >= self.apu_output.max_cycles_per_sample)
             || (self.apu_output.sample_cycles >= clock_rate)
-            || (self.apu.square_sweep_calculate_countdown != 0
-                || self.apu.channel_1_restart_hold != 0
-                || self.apu.square_sweep_calculate_countdown_reload_timer != 0)
+            || self.apu_runs_every_call()
+    }
+
+    /// Not in SameBoy: the part of `apu_has_to_run` that does not depend on the
+    /// time. While it holds, `apu_run(false)` runs at every call (the halted
+    /// fast path in `timing.rs` takes no step then).
+    #[inline]
+    pub(crate) fn apu_runs_every_call(&self) -> bool {
+        (self.apu.square_sweep_calculate_countdown != 0
+            || self.apu.channel_1_restart_hold != 0
+            || self.apu.square_sweep_calculate_countdown_reload_timer != 0)
             || (self.model <= Model::CgbE
                 && (self.apu.wave_channel.bugged_read_countdown != 0
                     || (self.apu.wave_channel.enable

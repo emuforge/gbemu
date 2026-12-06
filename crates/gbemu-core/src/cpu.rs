@@ -334,6 +334,18 @@ impl Gb {
         self.hdma_run()
     }
 
+    /// `halt_quiet_steps` (not in SameBoy); none with the flat memory, nor in a
+    /// test that steps exactly.
+    fn bus_halt_quiet_steps(&self) -> u32 {
+        #[cfg(test)]
+        {
+            if tests::flat_active() || crate::timing::EXACT_HALT.get() {
+                return 0;
+            }
+        }
+        self.halt_quiet_steps()
+    }
+
     /// `GB_timing_sync`.
     fn bus_timing_sync(&mut self) {
         #[cfg(test)]
@@ -1734,6 +1746,15 @@ impl Gb {
                 self.bus_advance_cycles(8);
             }
             return;
+        }
+
+        // Not in SameBoy: the halted steps in which nothing can happen, at once,
+        // and then the step in which something may, below.
+        if self.halted {
+            let quiet_steps = self.bus_halt_quiet_steps();
+            if quiet_steps != 0 {
+                self.advance_halted_quietly(quiet_steps);
+            }
         }
 
         if (self.interrupt_enable & 0x10) != 0 && (self.ime || self.halted) {
