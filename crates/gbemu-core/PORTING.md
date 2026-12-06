@@ -311,3 +311,33 @@ The core reads no clock, random source, file or environment variable.
   programs whose license allows it in git.
 - `cargo build -p gbemu-core` and `cargo clippy -p gbemu-core --all-targets --
   -D warnings` pass when you are done, and `cargo fmt` has been run.
+
+## Decided while porting
+
+- **Clippy and a faithful form.** Where clippy objects to SameBoy's form and an
+  idiom does exactly the same, use the idiom and keep C's form in a comment
+  (`value.rotate_left(4) // (value >> 4) | (value << 4)`). Where SameBoy keeps
+  cases apart that do the same, keep them and allow the lint on that statement
+  only, with a comment (`#[allow(clippy::if_same_then_else)]`).
+- **C's `++` and `--` in expressions** are small helpers of the module that has
+  them: `cpu.rs` has `pc_post_inc` (`gb->pc++`), `pc_dec`, `sp_post_inc`,
+  `sp_pre_dec` (`--gb->sp`), `hl_post_inc` and `hl_post_dec`, all wrapping.
+- **Flags in AF.** `cpu.rs` declares `CARRY_FLAG`, `HALF_CARRY_FLAG`,
+  `SUBTRACT_FLAG` and `ZERO_FLAG` again as `u16`, shadowing the `u8` ones of
+  `gb.rs` in that module, so that `self.registers[REGISTER_AF] &= !(ZERO_FLAG |
+  CARRY_FLAG)` is C's `gb->af &= ~(...)`. Elsewhere, widen before `!`:
+  `!(FLAG as u16)`, never `!FLAG as u16`.
+- **Testing one part alone.** A part may be tested without the parts it calls
+  (which may not be ported yet) through a test-only stand-in. The CPU reaches the
+  rest of the console only through `bus_read_memory`, `bus_write_memory`,
+  `bus_advance_cycles`, `bus_trigger_oam_bug`, `bus_display_sync`, `bus_dma_run`,
+  `bus_hdma_run` and `bus_timing_sync`, each the SameBoy call it names. Under
+  `#[cfg(test)]` each first asks the test's flat 64 KiB memory, when one is set;
+  outside tests each is only the call. No other behavior may depend on `cfg(test)`.
+- **Test sets that are not ours** (SingleStepTests and the like) stay out of the
+  repository. As in forge, `CHIP_TESTS` names the folder that has them
+  (`$CHIP_TESTS/sm83/v1`); without it the test prints that it did not run, and
+  passes. Run them in release:
+  `CHIP_TESTS=FOLDER cargo test --release -p gbemu-core -- --nocapture sm83`.
+  Where SameBoy does more than such a set models, SameBoy is the base, and the
+  test lists each such case and what it leaves out.
