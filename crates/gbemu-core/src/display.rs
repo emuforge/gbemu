@@ -1527,9 +1527,18 @@ impl Gb {
     /// same order: no WY check is scheduled (so the first `if` changes nothing), the
     /// line does not end within the cycles, no delayed hblank interrupt is pending,
     /// the console is not stopped, and the state machine's `GB_STATE_MACHINE` would
-    /// return.
+    /// return, or it would go on at a batch point that returns at once.
+    ///
+    /// The batch points are states 5 (the OAM search, `GB_BATCHPOINT(..., 5, 80)`)
+    /// and 3 (mode 3 drawn at once, `GB_BATCHPOINT(..., 3,
+    /// mode3_batching_length)`); no `GB_SLEEP` stores either. Entered at one, the
+    /// state machine's first statement is the batch point, which stores the same
+    /// state and returns when batching is allowed (`!force`, as the WY check that
+    /// could set `force` is not scheduled) and the cycles are fewer than it waits
+    /// for. Then the whole call has only added the cycles, as here.
     #[inline(always)]
     pub(crate) fn display_run(&mut self, cycles: u32, force: bool) {
+        let display_cycles = self.display_cycles.wrapping_add(cycles as i32);
         if self.wy_check_scheduled
             || ((self.io_registers[IO_LCDC as usize] & LCDC_ENABLE) != 0
                 && ((self.cycles_for_line as u32 * 2)
@@ -1538,7 +1547,14 @@ impl Gb {
                     > (LINE_LENGTH * 2) as i32)
             || self.delayed_glitch_hblank_interrupt
             || self.stopped
-            || self.display_cycles.wrapping_add(cycles as i32) > 0
+            || (display_cycles > 0
+                && (force
+                    || display_cycles
+                        >= match self.display_state {
+                            5 => 80 * 2,
+                            3 => self.mode3_batching_length as i32 * 2,
+                            _ => 1,
+                        }))
         {
             self.display_run_full(cycles, force);
             return;
@@ -1552,7 +1568,7 @@ impl Gb {
         } else {
             self.frame_repeat_countdown = 0;
         }
-        self.display_cycles = self.display_cycles.wrapping_add(cycles as i32);
+        self.display_cycles = display_cycles;
     }
 
     /// `GB_display_run`, all of it: see [`Gb::display_run`].
@@ -3057,16 +3073,35 @@ mod tests {
     /// the same state and show the same picture. Returns how many of the checks
     /// started where the PPU sleeps through the cycles, the case that
     /// `display_run` shortens.
-    fn display_run_matches_display_run_full(model: Model, boot: &[u8], steps: u32) -> u32 {
+    fn display_run_matches_display_run_full(model: Model, boot: &[u8], steps: u32) -> (u32, u32) {
         let mut gb = Gb::init(model);
         gb.load_boot_rom_from_buffer(boot);
         gb.reset();
-        let mut sleeping = 0;
+        let (mut sleeping, mut waiting) = (0, 0);
         for step in 0..steps {
             if step % 61 == 0 {
-                for (cycles, force) in [(0, true), (4, false), (8, false), (24, false)] {
-                    if gb.display_cycles.wrapping_add(cycles as i32) <= 0 {
+                // Fixed amounts, and those that end just before, at and just after
+                // the time when the state machine acts.
+                let wait = match gb.display_state {
+                    5 => 160,
+                    3 => gb.mode3_batching_length as i32 * 2,
+                    _ => 1,
+                };
+                let edge = wait.wrapping_sub(gb.display_cycles) as u32;
+                let edges = [edge.wrapping_sub(1), edge, edge.wrapping_add(1)];
+                let mut calls = vec![(0, true), (4, false), (8, false), (24, false), (64, false)];
+                calls.extend(edges.iter().filter(|&&c| c < 1000).map(|&c| (c, false)));
+                calls.extend(edges.iter().filter(|&&c| c < 1000).map(|&c| (c, true)));
+                for (cycles, force) in calls {
+                    let after = gb.display_cycles.wrapping_add(cycles as i32);
+                    if after <= 0 {
                         sleeping += 1;
+                    } else if !force
+                        && ((gb.display_state == 5 && after < 160)
+                            || (gb.display_state == 3
+                                && after < gb.mode3_batching_length as i32 * 2))
+                    {
+                        waiting += 1;
                     }
                     let mut short = gb.clone();
                     let mut full = gb.clone();
@@ -3081,20 +3116,22 @@ mod tests {
             }
             gb.cpu_run();
         }
-        sleeping
+        (sleeping, waiting)
     }
 
     #[test]
     fn display_run_leaves_what_display_run_full_leaves_on_a_dmg() {
-        let sleeping =
+        let (sleeping, waiting) =
             display_run_matches_display_run_full(Model::DmgB, &crate::boot::DMG, 300_000);
         assert!(sleeping > 1000, "only {sleeping} checks while the PPU sleeps");
+        assert!(waiting > 1000, "only {waiting} checks while it waits at a batch point");
     }
 
     #[test]
     fn display_run_leaves_what_display_run_full_leaves_on_a_cgb() {
-        let sleeping =
+        let (sleeping, waiting) =
             display_run_matches_display_run_full(Model::CgbE, &crate::boot::CGB, 300_000);
         assert!(sleeping > 1000, "only {sleeping} checks while the PPU sleeps");
+        assert!(waiting > 1000, "only {waiting} checks while it waits at a batch point");
     }
 }
