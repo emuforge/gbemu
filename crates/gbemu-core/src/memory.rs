@@ -307,6 +307,9 @@ impl Gb {
     }
 
     fn read_vram(&mut self, mut addr: u16) -> u8 {
+        // Not in SameBoy: a loop that reads VRAM, cartridge RAM, OAM or most I/O
+        // registers is not passed at once (`wait_quiet_passes`).
+        self.wait_pass.clean = false;
         let bank_offset = if self.cgb_vram_bank { 0x2000 } else { 0 };
         if !self.is_dma_active() {
             /* Prevent syncing from a DMA read. Batching doesn't happen during DMA anyway. */
@@ -371,6 +374,8 @@ impl Gb {
     }
 
     fn read_mbc_ram(&mut self, addr: u16) -> u8 {
+        // Not in SameBoy, as in read_vram.
+        self.wait_pass.clean = false;
         if self.cartridge_type.mbc_type == MbcType::Mbc7 {
             return self.read_mbc7_ram(addr);
         }
@@ -491,6 +496,30 @@ impl Gb {
         self.ram[(addr as usize & 0x0FFF) + self.cgb_ram_bank as usize * 0x1000]
     }
 
+    /// Not in SameBoy: a loop that waits can only be passed at once
+    /// (`wait_quiet_passes`) when its reads of I/O registers do nothing but sync
+    /// the display, and give a value that only a write or the display's states
+    /// and interrupt flags change: IF, STAT, LY and the registers that only the
+    /// CPU writes.
+    #[inline(always)]
+    fn passable_io_read(&mut self, reg: u8) {
+        match reg {
+            IO_IF | IO_LCDC | IO_STAT | IO_SCY | IO_SCX | IO_LY | IO_LYC | IO_DMA | IO_BGP
+            | IO_OBP0 | IO_OBP1 | IO_WY | IO_WX => {
+                let pass = &mut self.wait_pass;
+                if (pass.io_reads_len as usize) < crate::timing::WAIT_IO_READS_MAX {
+                    pass.io_reads[pass.io_reads_len as usize] =
+                        (reg, self.io_registers[reg as usize]);
+                    pass.io_reads_len += 1;
+                    pass.synced = true;
+                } else {
+                    pass.clean = false;
+                }
+            }
+            _ => self.wait_pass.clean = false,
+        }
+    }
+
     fn sync_ppu_if_needed(&mut self, register_accessed: u8) {
         match register_accessed {
             IO_IF | IO_LCDC | IO_STAT | IO_SCY | IO_SCX | IO_LY | IO_LYC | IO_DMA | IO_BGP
@@ -528,8 +557,9 @@ impl Gb {
         if addr < 0xFE00 {
             return self.read_banked_ram(addr);
         }
-
         if addr < 0xFF00 {
+            // Not in SameBoy, as in read_vram: OAM.
+            self.wait_pass.clean = false;
             self.display_sync();
             if self.oam_write_blocked && !self.is_cgb() {
                 if !self.disable_oam_corruption {
@@ -601,6 +631,8 @@ impl Gb {
         if addr < 0xFF80 {
             self.sync_ppu_if_needed(addr as u8);
             let reg = addr as u8;
+            // Not in SameBoy: which reads a loop that waits may make.
+            self.passable_io_read(reg);
             return match reg {
                 IO_IF => self.io_registers[IO_IF as usize] | 0xE0,
                 IO_TAC => self.io_registers[IO_TAC as usize] | 0xF8,

@@ -287,6 +287,7 @@ impl Gb {
                 return;
             }
         }
+        self.wait_pass.record(cycles);
         self.advance_cycles(cycles)
     }
 
@@ -346,6 +347,18 @@ impl Gb {
         self.halt_quiet_steps()
     }
 
+    /// Whether `wait_pass_end` may pass a loop that waits at once (not in
+    /// SameBoy): not with the flat memory, nor in a test that steps exactly.
+    pub(crate) fn bus_wait_skipping_allowed(&self) -> bool {
+        #[cfg(test)]
+        {
+            if tests::flat_active() || crate::timing::EXACT_WAIT.get() {
+                return false;
+            }
+        }
+        true
+    }
+
     /// `GB_timing_sync`.
     fn bus_timing_sync(&mut self) {
         #[cfg(test)]
@@ -378,6 +391,7 @@ impl Gb {
     /* TODO: Does this affect the address bus? Verify. */
     fn cycle_write_if(&mut self, value: u8) -> u8 {
         debug_assert!(self.pending_cycles != 0);
+        self.wait_pass.clean = false;
         self.bus_advance_cycles(self.pending_cycles as u8);
         self.address_bus = 0xFF00 + IO_IF as u16;
         let old = (self.io_registers[IO_IF as usize]) & 0x1F;
@@ -388,6 +402,7 @@ impl Gb {
 
     fn cycle_write(&mut self, addr: u16, value: u8) {
         debug_assert!(self.pending_cycles != 0);
+        self.wait_pass.clean = false;
         let mut conflict = Conflict::ReadOld;
         if (addr & 0xFF80) == 0xFF00 {
             let map: &[Conflict; 0x80] = if self.is_cgb() {
@@ -597,6 +612,10 @@ impl Gb {
             self.bus_advance_cycles(self.pending_cycles as u8);
         }
         self.address_bus = self.registers[register_id as usize];
+        // Not in SameBoy: the OAM bug can change OAM.
+        if (0xFE00..0xFF00).contains(&self.address_bus) {
+            self.wait_pass.clean = false;
+        }
         self.bus_trigger_oam_bug(self.registers[register_id as usize]); /* Todo: test T-cycle timing */
         self.pending_cycles = 4;
     }
@@ -611,6 +630,7 @@ impl Gb {
     /* Todo: test if multi-byte opcodes trigger the OAM bug correctly */
 
     fn ill(&mut self, opcode: u8) {
+        self.wait_pass.clean = false;
         self.attributed_log(LOG_ERROR, format_args!("Illegal Opcode. Halting.\n"));
         self.interrupt_enable = 0;
         self.halted = true;
@@ -652,6 +672,7 @@ impl Gb {
 
     /* TODO: Speed switch timing needs far more tests. Double to single is wrong to avoid odd mode. */
     fn stop(&mut self, opcode: u8) {
+        self.wait_pass.clean = false;
         self.flush_pending_cycles();
         self.bus_read_memory(self.pc()); // Timing is completely unverified, and only affects STOP triggering the OAM bug
         if (self.io_registers[IO_JOYP as usize] & 0x30) != 0x30 {
@@ -1213,6 +1234,7 @@ impl Gb {
     }
 
     fn halt(&mut self, opcode: u8) {
+        self.wait_pass.clean = false;
         self.cycle_read(self.pc());
         debug_assert_eq!(self.pending_cycles, 4);
         self.pending_cycles = 0;
@@ -1525,6 +1547,9 @@ impl Gb {
 
     fn ei(&mut self, opcode: u8) {
         /* ei is actually "disable interrupts for one instruction, then enable them". */
+        // Not in SameBoy: a pass of a loop that turns IME on may take an interrupt
+        // that was pending, so it is not passed at once (`wait_quiet_passes`).
+        self.wait_pass.clean = false;
         if !self.ime && !self.ime_toggle {
             self.ime_toggle = true;
         }
@@ -1736,6 +1761,7 @@ static OPCODES: [Opcode; 256] = [
 impl Gb {
     pub(crate) fn cpu_run(&mut self) {
         if self.stopped {
+            self.wait_pass.clean = false;
             self.bus_timing_sync();
             self.bus_advance_cycles(4);
             if (self.io_registers[IO_JOYP as usize] & 0x30) != 0x30 {
@@ -1751,6 +1777,7 @@ impl Gb {
         // Not in SameBoy: the halted steps in which nothing can happen, at once,
         // and then the step in which something may, below.
         if self.halted {
+            self.wait_pass.clean = false;
             let quiet_steps = self.bus_halt_quiet_steps();
             if quiet_steps != 0 {
                 self.advance_halted_quietly(quiet_steps);
@@ -1793,6 +1820,7 @@ impl Gb {
         }
         /* Call interrupt */
         else if effective_ime && interrupt_queue != 0 {
+            self.wait_pass.clean = false;
             self.halted = false;
             if self.hdma_on_hblank
                 && (self.io_registers[IO_STAT as usize] & 3) == 0
@@ -1849,14 +1877,23 @@ impl Gb {
             let pc = self.pc_post_inc();
             let opcode = self.cycle_read(pc);
             if self.hdma_on {
+                self.wait_pass.clean = false;
                 self.bus_hdma_run();
             }
             // Left out: the execution callback.
             if self.halt_bug {
+                self.wait_pass.clean = false;
                 self.pc_dec();
                 self.halt_bug = false;
             }
             OPCODES[opcode as usize](self, opcode);
+            self.flush_pending_cycles();
+            // Not in SameBoy: going back in the program ends a pass of a loop,
+            // which may be one that waits.
+            if self.pc() <= pc {
+                self.wait_pass_end();
+            }
+            return;
         }
 
         self.flush_pending_cycles();
