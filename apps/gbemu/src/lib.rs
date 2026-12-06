@@ -221,8 +221,17 @@ impl Console for Game {
         }
     }
 
-    fn load_state(&mut self, _state: &[u8]) -> Result<(), String> {
-        Err("gbemu has no savestates yet".into())
+    fn save_state(&mut self) -> Vec<u8> {
+        self.gb.save_state()
+    }
+
+    /// The cartridge's battery RAM is the state's from now on, and is what the app keeps (it
+    /// copied the one from before first).
+    fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
+        self.gb.load_state(state)?;
+        self.gb.clear_battery_dirty();
+        self.battery = (self.gb.battery_size() > 0).then(|| self.gb.save_battery());
+        Ok(())
     }
 
     fn battery(&self) -> Option<&[u8]> {
@@ -278,6 +287,40 @@ mod tests {
             all | bit
         });
         assert_eq!(all, 0xFF);
+    }
+
+    /// A cartridge with RAM and a battery, whose program counts in the first byte of its RAM.
+    fn counting_cartridge() -> Vec<u8> {
+        let mut rom = vec![0u8; 0x8000];
+        rom[0x100..0x104].copy_from_slice(&[0x00, 0xC3, 0x50, 0x01]); // nop; jp $0150
+        rom[0x147] = 0x03; // MBC1, RAM and a battery
+        rom[0x149] = 2; // 8 KiB
+        rom[0x150..0x15C].copy_from_slice(&[
+            0x3E, 0x0A, 0xEA, 0x00, 0x00, // ld a,$0A; ld ($0000),a: RAM on
+            0x3C, 0xEA, 0x00, 0xA0, // inc a; ld ($A000),a
+            0xC3, 0x55, 0x01, // jp $0155
+        ]);
+        rom
+    }
+
+    #[test]
+    fn a_loaded_state_s_battery_ram_is_what_the_app_keeps() {
+        let start = Start::for_tests(&[0, 0, 0]);
+        let mut game = Game::load(&counting_cartridge(), &start).unwrap();
+        let input = [Input::default(); PLAYERS];
+        for _ in 0..60 {
+            game.step(&input).unwrap();
+        }
+        let state = game.save_state();
+        let then = game.gb.save_battery();
+        for _ in 0..10 {
+            game.step(&input).unwrap();
+        }
+        assert_ne!(game.battery(), Some(&then[..]));
+        game.load_state(&state).unwrap();
+        assert_eq!(game.battery(), Some(&then[..]));
+        assert!(game.load_state(b"no state").is_err());
+        assert_eq!(game.battery(), Some(&then[..]));
     }
 
     #[test]

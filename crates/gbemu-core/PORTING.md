@@ -31,8 +31,8 @@ Phase 2 replaces the bodies, one module per agent.
 
 Left out entirely, with no fields and no stubs: the debugger, cheats and cheat
 search, the disassembler, symbol hashes, rewind, the Super Game Boy, the printer,
-the Workboy, GBS music files, `save_state.c` (gbemu will use forge's
-`forge-state`), the borders of `Core/graphics`, audio recording (WAV, AIFF and
+the Workboy, GBS music files, `save_state.c` (savestates are forge's
+`forge-state`, in `state.rs`), the borders of `Core/graphics`, audio recording (WAV, AIFF and
 VGM), loading anything from a file (ROMs, boot ROMs, batteries, ISX), turbo mode,
 host-clock timing, thread checks, and SameBoy's `BootROMs/` (never read or copy
 anything from that folder).
@@ -132,13 +132,21 @@ Functions dropped from the ported files, so do not look for them:
 - `Gb::zeroed()`: SameBoy's `memset(gb, 0, sizeof(*gb))`.
 - `Gb::clear_section(Section::mbc)`: `memset(GB_GET_SECTION(gb, mbc), 0,
   GB_SECTION_SIZE(mbc))`.
-- `SAVED_SECTIONS`: the sections before `unsaved`. SameBoy's
+- `SAVED_SECTIONS`: the sections before `unsaved`, which is a block of its own
+  (`unsaved { .. }`) at the end. SameBoy's
   `memset(gb, 0, GB_SECTION_OFFSET(unsaved))` in `GB_reset_internal`, which keeps
   the `rtc` section, is `for s in SAVED_SECTIONS { if s != Section::rtc {
   self.clear_section(s) } }`.
 
+- `Gb::section_state`: saves or loads a saved section's fields in their order,
+  for `state.rs`. Each field's type implements forge's `Stateful` there.
+- `Gb::UNSAVED_FIELDS`: the names of the `unsaved` fields, which `state.rs` lists
+  with whether a savestate keeps each and why.
+
 A field the port needs and `Gb` lacks is added in its section, in SameBoy's
-order, with the value it has after `memset`. The struct already has every field
+order, with the value it has after `memset`. A field added to a saved section
+changes that section's layout in a savestate: give it the next version in
+`state.rs`. One added to `unsaved` is listed in `state.rs`'s `UNSAVED`. The struct already has every field
 that the ported C files use; check `gb.h` before adding one.
 
 - **Unions.** The registers are `registers: [u16; 6]`, indexed by `REGISTER_AF`
