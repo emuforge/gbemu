@@ -622,9 +622,9 @@ impl Gb {
             if self.model <= Model::CgbE {
                 // Not in SameBoy: a DAC that is fully charged and on, or fully
                 // discharged and off, stays so. The step that SameBoy adds or takes
-                // is at least 20000 / 2^32, far more than half of 1.0's last bit,
-                // so it would pass 1.0 or 0.0 and be set back, with the multiplier
-                // CH_STEP or 0.
+                // is at least 20000 / 2^32 (infinite at a sample rate of 0), far
+                // more than half of 1.0's last bit, so it would pass 1.0 or 0.0 and
+                // be set back, with the multiplier CH_STEP or 0.
                 let level = self.apu_output.dac_discharge[i];
                 if sound_shortcuts() && dac_enabled && level == 1.0 {
                 } else if sound_shortcuts() && !dac_enabled && level == 0.0 {
@@ -1176,6 +1176,19 @@ impl Gb {
             let silent = self.noise_is_silent();
             // The first step whose counter is a multiple of mask, then every mask-th.
             let mut step = mask - (start & (mask - 1));
+            if silent && !self.apu.noise_channel.narrow && step <= steps {
+                let edges = (steps - step) / mask + 1;
+                let last = step + (edges - 1) * mask;
+                self.noise_edges_silently_wide(start + step, edges, mask);
+                if (start + last) & mask != 0
+                    && last == steps
+                    && cycles_left == 0
+                    && !self.cgb_double_speed
+                {
+                    self.apu.pcm_mask[1] &= 0x0F;
+                }
+                step = steps + 1;
+            }
             while step <= steps {
                 if (start + step) & mask != 0 {
                     if step == steps
@@ -1202,6 +1215,51 @@ impl Gb {
         self.apu.noise_channel.did_step_counter = true;
         self.apu.noise_channel.counter_countdown = divisor as u8;
         cycles_left as u16
+    }
+
+    /// Not in SameBoy: the LFSR's clocks and the DMG's latches at `edges` edges
+    /// of the noise counter's bit `mask`, the first where the counter reaches
+    /// `first` (before masking), when `noise_is_silent` and the LFSR is 15 bits
+    /// wide, as `noise_steps_at_edges` would make them one at a time.
+    ///
+    /// Why the result is the same: edges alternate between rising (a clock) and
+    /// falling (a DMG's latch of the feedback). On a DMG every clock but a first
+    /// one before any falling edge takes the feedback of the LFSR as it is, as
+    /// every clock on a CGB does, so all but that one are `wide_lfsr_clocks`.
+    /// The latch is left with the feedback at the last falling edge: of the final
+    /// LFSR if the last edge falls, else of the one before the last clock. The
+    /// fields that a clock only sets are set as the last clock sets them.
+    fn noise_edges_silently_wide(&mut self, first: u32, edges: u32, mask: u32) {
+        let first_rises = first & mask != 0;
+        let mut clocks = if first_rises { edges.div_ceil(2) } else { edges / 2 };
+        if clocks == 0 {
+            // One falling edge.
+            if !self.is_cgb() {
+                self.apu.noise_feedback_latch = self.lfsr_feedback();
+            }
+            return;
+        }
+        let last_rises = first_rises == (edges % 2 == 1);
+        let feedback = |lfsr: u16| (lfsr ^ (lfsr >> 1) ^ 1) & 1 != 0;
+        let dmg = !self.is_cgb();
+        let mut lfsr = self.apu.noise_channel.lfsr;
+        if dmg && first_rises {
+            let latch = self.apu.noise_feedback_latch;
+            lfsr = (lfsr >> 1) & !0x4000 | if latch { 0x4000 } else { 0 };
+            clocks -= 1;
+        }
+        let mut before_last = self.apu.noise_channel.lfsr;
+        if clocks != 0 {
+            before_last = wide_lfsr_clocks(lfsr, clocks - 1);
+            lfsr = wide_lfsr_clocks(before_last, 1);
+        }
+        if dmg && (edges > 1 || !first_rises) {
+            self.apu.noise_feedback_latch = feedback(if last_rises { before_last } else { lfsr });
+        }
+        self.apu.noise_channel.lfsr = lfsr;
+        self.apu.lfsr_bit_7_before_step = before_last & 0x80 != 0;
+        self.apu.noise_channel.current_lfsr_sample = lfsr & 1 != 0;
+        self.apu.lfsr_stepped_in_narrow = false;
     }
 
     /// Not in SameBoy: `shift_lfsr_with_feedback` without `update_lfsr`'s
@@ -3104,6 +3162,22 @@ fn band_limited_read(band_limited: &mut BandLimited, output: &mut Sample, multip
     }
 }
 
+/// Not in SameBoy: `clocks` clocks of a 15-bit-wide LFSR that each take the
+/// feedback of the LFSR as it is (`lfsr_feedback`), 14 at a time. In n <= 14
+/// clocks, clock j (from 0) reads bits 0 and 1 after j shifts, which are bits j
+/// and j + 1 as they were, as no new bit has come down that far; its new bit
+/// goes in at bit 14 and moves down to bit 15 - n + j. Bit 15 is gone after the
+/// first clock.
+fn wide_lfsr_clocks(mut lfsr: u16, mut clocks: u32) -> u16 {
+    while clocks != 0 {
+        let n = clocks.min(14);
+        let new_bits = !(lfsr ^ (lfsr >> 1)) & ((1 << n) - 1);
+        lfsr = ((lfsr & 0x7FFF) >> n) | (new_bits << (15 - n));
+        clocks -= n;
+    }
+    lfsr
+}
+
 fn smooth(x: f64) -> f64 {
     3.0 * x * x - 2.0 * x * x * x
 }
@@ -3678,6 +3752,26 @@ mod tests {
     }
 
     #[test]
+    fn many_wide_lfsr_clocks_at_once_are_what_one_at_a_time_makes() {
+        let mut next = numbers(0x1234_5678);
+        for _ in 0..100_000 {
+            let mut gb = console(Model::CgbE, 48000);
+            let start = next(0x10000) as u16;
+            let clocks = next(40);
+            gb.apu.noise_channel.lfsr = start;
+            for _ in 0..clocks {
+                let feedback = gb.lfsr_feedback();
+                gb.shift_lfsr_silently(feedback);
+            }
+            assert_eq!(
+                wide_lfsr_clocks(start, clocks),
+                gb.apu.noise_channel.lfsr,
+                "{start:04x} {clocks}"
+            );
+        }
+    }
+
+    #[test]
     fn the_noise_counters_steps_taken_at_their_edges_leave_what_every_step_does() {
         let mut next = numbers(0x2545_F491);
         let models = [Model::DmgB, Model::Mgb, Model::CgbC, Model::CgbE, Model::AgbA];
@@ -3700,12 +3794,15 @@ mod tests {
             noise.current_volume = if next(2) == 0 { 0 } else { next(16) as u8 };
             noise.counter = next(0x4000) as u16;
             noise.counter_countdown = next(64) as u8;
-            noise.lfsr = next(0x8000) as u16;
+            noise.lfsr = next(0x10000) as u16;
             noise.narrow = next(2) == 0;
             noise.current_lfsr_sample = next(2) == 0;
             noise.did_step_counter = next(2) == 0;
             let most = [4, 50, 400][next(3) as usize];
             fast.apu.apu_cycles = 1 + next(most) as u16;
+            // The time that the cycles give the samples, as in `run`.
+            fast.apu_output.sample_cycles =
+                fast.apu.apu_cycles as u32 * 2 * fast.apu_output.sample_rate;
             if fast.apu.noise_counter_active || fast.apu.noise_background_counter_active {
                 kinds[match (fast.apu.is_active[NOISE], fast.noise_is_silent()) {
                     (false, _) => 0,
