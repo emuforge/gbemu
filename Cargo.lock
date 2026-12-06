@@ -629,6 +629,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-firmware"
+version = "0.1.0"
+source = "git+https://github.com/emuforge/forge?rev=42a17923443732be0a3274acc9b04e621eda21a6#42a17923443732be0a3274acc9b04e621eda21a6"
+dependencies = [
+ "serde_json",
+ "sha1",
+]
+
+[[package]]
 name = "forge-menu"
 version = "0.1.0"
 source = "git+https://github.com/emuforge/forge?rev=42a17923443732be0a3274acc9b04e621eda21a6#42a17923443732be0a3274acc9b04e621eda21a6"
@@ -755,7 +764,9 @@ name = "gbemu-dev"
 version = "0.1.0"
 dependencies = [
  "forge-app",
+ "forge-firmware",
  "gbemu-core",
+ "serde_json",
 ]
 
 [[package]]

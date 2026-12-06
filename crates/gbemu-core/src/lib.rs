@@ -30,7 +30,10 @@ mod memory;
 mod model;
 mod random;
 mod rumble;
+mod snapshot;
 mod timing;
+
+pub use snapshot::Snapshot;
 
 use core::fmt;
 
@@ -372,6 +375,43 @@ impl GameBoy {
     /// save has been kept.
     pub fn clear_battery_dirty(&mut self) {
         self.gb.clear_battery_dirty();
+    }
+
+    /// Runs one step of the CPU, an instruction or an interrupt's entry, with these buttons held,
+    /// and gives how long it took, in the units of [`Snapshot::clock`]. For developer tools: a
+    /// step can end in the middle of a frame, and its sound is not kept.
+    pub fn step(&mut self, buttons: u8) -> u32 {
+        self.gb.set_key_mask(buttons);
+        self.gb.apu_output.samples.clear();
+        self.gb.run()
+    }
+
+    /// The time since power on, in the units of [`Snapshot::clock`].
+    pub fn clock(&self) -> u64 {
+        self.gb.step_clock
+    }
+
+    /// Whether the boot ROM is still mapped: until its write to `$FF50`, after which the game
+    /// runs from `$0100`.
+    pub fn boot_rom_mapped(&self) -> bool {
+        !self.gb.boot_rom_finished
+    }
+
+    /// What the console is now, for developer tools.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot::of(&self.gb)
+    }
+
+    /// From now on, and until [`GameBoy::take_boot_writes`], notes each write of the CPU while
+    /// the boot ROM is mapped, for developer tools.
+    pub fn note_boot_writes(&mut self) {
+        self.gb.boot_writes.get_or_insert_with(Vec::new);
+    }
+
+    /// The writes noted since [`GameBoy::note_boot_writes`], which stops noting them: when, in
+    /// the units of [`Snapshot::clock`], where and what.
+    pub fn take_boot_writes(&mut self) -> Vec<(u64, u16, u8)> {
+        self.gb.boot_writes.take().unwrap_or_default()
     }
 
     /// A hash of the console's memory: work RAM, high RAM, video RAM, OAM and the

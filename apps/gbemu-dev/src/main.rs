@@ -3,6 +3,10 @@
 //! (`docs/development.md`).
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "firmware")]
+mod firmware;
+mod handoff;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -18,6 +22,10 @@ usage: gbemu-dev COMMAND GAME [options]
   verify   hashes of each frame's memory, picture, sound and state, 8 bytes each, to --out
   core     a hash of each frame's memory and state, 8 bytes, to --out (--headless changes nothing yet)
   shot     pictures after the frames --at (with commas), to --out-N.ppm
+  handoff  runs to the boot program's hand-off (its write to $FF50) and prints the state there
+           as a line of JSON: the registers, the I/O registers, the palettes, which bytes of
+           memory it wrote or are not 0 (never what they hold), the timers and the screen
+  compare  the hand-off of the original (--firmware) and of ours, field by field
 
   --frames N   how many frames (600, or those of --random)
   --random N   N frames with buttons that look random, and are the same each time: Start for
@@ -28,7 +36,14 @@ usage: gbemu-dev COMMAND GAME [options]
   --model M    dmg, mgb, cgb or agb; by default, the Color when the header says the game is for
                it, and the DMG otherwise
   --press F:B  hold buttons B (a, b, start, select, up, down, left, right, joined with +) from
-               frame F for 10 frames; can be given more than once";
+               frame F for 10 frames; can be given more than once
+  --hold B     hold buttons B from power on until the hand-off
+  --from-handoff  count the frames from the hand-off, not from power on
+  --writes PATH   for handoff: the boot program's writes to the I/O registers, to PATH: the time
+               in 8 MHz units since power on, the register and the value, one a line
+  --firmware PATH  only in a build with the firmware feature: a dump of your own console's boot
+               ROM, in place of ours (docs/development.md); handoff and compare default to the
+               Color for a dump of 2,304 bytes and the Game Boy for one of 256";
 
 struct Options {
     frames: u32,
@@ -37,6 +52,10 @@ struct Options {
     out: PathBuf,
     model: Option<Model>,
     presses: Vec<(u32, u8)>,
+    hold: u8,
+    from_handoff: bool,
+    writes: Option<PathBuf>,
+    firmware: Option<PathBuf>,
 }
 
 fn buttons(names: &str) -> Result<u8, String> {
@@ -65,6 +84,10 @@ fn options(args: &[String]) -> Result<Options, String> {
         out: "shot".into(),
         model: None,
         presses: Vec::new(),
+        hold: 0,
+        from_handoff: false,
+        writes: None,
+        firmware: None,
     };
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -101,6 +124,10 @@ fn options(args: &[String]) -> Result<Options, String> {
                     .presses
                     .push((frame.parse().map_err(|e| format!("--press: {e}"))?, buttons(names)?));
             }
+            "--hold" => options.hold = buttons(value()?)?,
+            "--from-handoff" => options.from_handoff = true,
+            "--writes" => options.writes = Some(value()?.into()),
+            "--firmware" => options.firmware = Some(value()?.into()),
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -159,13 +186,103 @@ fn write_ppm(path: &Path, frame: &[u32]) -> std::io::Result<()> {
     std::fs::write(path, out)
 }
 
+/// The dump that `--firmware` names, and the model that runs it.
+#[cfg(feature = "firmware")]
+fn firmware_image(path: &Path, model: Option<Model>) -> Result<(Vec<u8>, Model), String> {
+    firmware::load(path, model)
+}
+
+#[cfg(not(feature = "firmware"))]
+fn firmware_image(_: &Path, _: Option<Model>) -> Result<(Vec<u8>, Model), String> {
+    Err("--firmware needs a build with the firmware feature (docs/development.md)".into())
+}
+
+/// A console with this boot program and the game in it, turned on.
+fn console(model: Model, boot_image: &[u8], rom: &[u8]) -> Result<GameBoy, String> {
+    let mut gb = GameBoy::new(model, boot_image, 0).map_err(|e| e.to_string())?;
+    gb.load_rom(rom).map_err(|e| format!("refused: {e}"))?;
+    gb.set_sample_rate(48_000);
+    Ok(gb)
+}
+
+/// The longest that a boot program may take: ten seconds.
+const BOOT_LIMIT: u64 = 10 * 8_388_608;
+
+/// `handoff` and `compare`.
+fn handoff(command: &str, game: &Path, rom: &[u8], options: &Options) -> Result<(), String> {
+    let original = match &options.firmware {
+        Some(path) => Some(firmware_image(path, options.model)?),
+        None if command == "compare" => return Err("compare needs --firmware".into()),
+        None => None,
+    };
+    let model = handoff::model(options.model.or(original.as_ref().map(|(_, model)| *model)));
+    let ours =
+        handoff::run(&mut console(model, boot::for_model(model), rom)?, options.hold, BOOT_LIMIT)?;
+    let name = game.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let print = |boot: &str, run: &handoff::Handoff| {
+        let line = serde_json::json!({
+            "game": name, "boot": boot, "model": format!("{model:?}"), "held": options.hold,
+            "header": handoff::header(rom), "fields": handoff::fields(run),
+        });
+        println!("{line}");
+    };
+    let Some((image, _)) = original else {
+        print("ours", &ours);
+        return write_io(options, &ours);
+    };
+    let theirs = handoff::run(&mut console(model, &image, rom)?, options.hold, BOOT_LIMIT)?;
+    if command == "handoff" {
+        print("original", &theirs);
+        return write_io(options, &theirs);
+    }
+    let (a, b) = (handoff::fields(&theirs), handoff::fields(&ours));
+    // The original's hand-off too, for tools that read the reports of many games.
+    print("original", &theirs);
+    let mut differ = Vec::new();
+    for (field, value) in &a {
+        if handoff::NOT_COMPARED.contains(&field.as_str()) || b.get(field) == Some(value) {
+            continue;
+        }
+        let ours = b.get(field).unwrap_or(&serde_json::Value::Null);
+        println!("differs {field}: original {value} ours {ours}");
+        differ.push(field.clone());
+    }
+    let summary = serde_json::json!({ "compare": {
+        "game": name, "held": options.hold, "fields": a.len() - handoff::NOT_COMPARED.len(),
+        "differ": differ,
+    }});
+    println!("{summary}");
+    Ok(())
+}
+
+fn write_io(options: &Options, run: &handoff::Handoff) -> Result<(), String> {
+    match &options.writes {
+        Some(path) => std::fs::write(path, handoff::io_writes(run))
+            .map_err(|e| format!("{}: {e}", path.display())),
+        None => Ok(()),
+    }
+}
+
 fn run(command: &str, game: &Path, options: &Options) -> Result<(), String> {
     let rom = forge_app::files::read_game(game, &["gb", "gbc", "zip"])?;
-    let model = options.model.unwrap_or_else(|| model_for(&rom));
+    if matches!(command, "handoff" | "compare") {
+        return handoff(command, game, &rom, options);
+    }
+    let (boot_image, model) = match &options.firmware {
+        Some(path) => firmware_image(path, options.model.or(Some(model_for(&rom))))?,
+        None => {
+            let model = options.model.unwrap_or_else(|| model_for(&rom));
+            (boot::for_model(model).to_vec(), model)
+        }
+    };
     let new = || {
-        let mut gb = GameBoy::new(model, boot::for_model(model), 0).map_err(|e| e.to_string())?;
-        gb.load_rom(&rom).map_err(|e| format!("refused: {e}"))?;
-        gb.set_sample_rate(48_000);
+        let mut gb = console(model, &boot_image, &rom)?;
+        while (options.hold != 0 || options.from_handoff) && gb.boot_rom_mapped() {
+            gb.step(options.hold);
+            if gb.clock() > BOOT_LIMIT {
+                return Err("the boot program did not hand over".to_string());
+            }
+        }
         Ok::<_, String>(gb)
     };
     let out = || -> Result<std::io::BufWriter<std::fs::File>, String> {
@@ -227,7 +344,7 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    if !matches!(command.as_str(), "run" | "verify" | "core" | "shot") {
+    if !matches!(command.as_str(), "run" | "verify" | "core" | "shot" | "handoff" | "compare") {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }

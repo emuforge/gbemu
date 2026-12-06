@@ -1772,7 +1772,13 @@ impl Gb {
             self.data_bus_decay_countdown = self.data_bus_decay;
         }
 
-        // Left out: the write memory callback.
+        // Left out: the write memory callback. In its place, for developer tools, the writes of the
+        // boot ROM (`GameBoy::note_boot_writes`).
+        if !self.boot_rom_finished
+            && let Some(writes) = &mut self.boot_writes
+        {
+            writes.push((self.step_clock + u64::from(self.cycles_since_run), addr, value));
+        }
 
         if self.is_addr_in_dma_use(addr) {
             let oam_write = addr >= 0xFE00;
