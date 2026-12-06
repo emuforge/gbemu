@@ -531,7 +531,7 @@ impl Gb {
         }
 
         self.joypad_run(cycles as u32);
-        self.apu_run(false);
+        self.apu_run_if_needed();
         self.display_run(cycles as u32, false);
         if !self.stopped {
             // TODO: Verify what happens in STOP mode

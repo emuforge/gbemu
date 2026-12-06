@@ -1173,6 +1173,34 @@ impl Gb {
         }
     }
 
+    /// Whether `apu_run(false)` runs `cycles` now: SameBoy's conditions in
+    /// `GB_apu_run`. SameBoy also runs at once while the wave channel plays; here
+    /// that waits for `apu_catch_up_wave`.
+    #[inline]
+    fn apu_has_to_run(&self, cycles: u16, clock_rate: u32) -> bool {
+        ((cycles as u32).wrapping_add(self.apu_output.cycles_since_render)
+            >= self.apu_output.max_cycles_per_sample)
+            || (self.apu_output.sample_cycles >= clock_rate)
+            || (self.apu.square_sweep_calculate_countdown != 0
+                || self.apu.channel_1_restart_hold != 0
+                || self.apu.square_sweep_calculate_countdown_reload_timer != 0)
+            || (self.model <= Model::CgbE
+                && (self.apu.wave_channel.bugged_read_countdown != 0
+                    || (self.apu.wave_channel.enable
+                        && self.apu.wave_channel.pulsed
+                        && (!self.apu.is_active[WAVE]
+                            || self.apu.noise_channel.dmg_delayed_start != 0))))
+    }
+
+    /// `GB_apu_run(gb, false)`, with its first test where it is called, so that
+    /// a step that leaves the cycles waiting costs no call.
+    #[inline]
+    pub(crate) fn apu_run_if_needed(&mut self) {
+        if self.apu_has_to_run(self.apu.apu_cycles, self.get_clock_rate()) {
+            self.apu_run(false);
+        }
+    }
+
     /// `GB_apu_run`: runs the APU for the cycles in `apu.apu_cycles`. Unless
     /// `force` is set, it waits until something has to be done.
     pub(crate) fn apu_run(&mut self, force: bool) {
@@ -1185,22 +1213,7 @@ impl Gb {
         loop {
             cycles = self.apu.apu_cycles;
 
-            if force
-                || ((cycles as u32).wrapping_add(self.apu_output.cycles_since_render)
-                    >= self.apu_output.max_cycles_per_sample)
-                || (self.apu_output.sample_cycles >= clock_rate)
-                || (self.apu.square_sweep_calculate_countdown != 0
-                    || self.apu.channel_1_restart_hold != 0
-                    || self.apu.square_sweep_calculate_countdown_reload_timer != 0)
-                || (self.model <= Model::CgbE
-                    && (self.apu.wave_channel.bugged_read_countdown != 0
-                        || (self.apu.wave_channel.enable
-                            && self.apu.wave_channel.pulsed
-                            && (!self.apu.is_active[WAVE]
-                                || self.apu.noise_channel.dmg_delayed_start != 0))))
-            {
-                /* SameBoy also runs at once while the wave channel plays; here that
-                waits for `apu_catch_up_wave`. */
+            if force || self.apu_has_to_run(cycles, clock_rate) {
                 force = true;
             }
             if !force {
