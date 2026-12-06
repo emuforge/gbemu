@@ -10,6 +10,7 @@
 
 // Ported from SameBoy (https://github.com/LIJI32/SameBoy) v1.0.5, Core/timing.c. Copyright (c) 2015-2026 Lior Halphon, MIT (Expat) license; see ATTRIBUTION.md.
 
+use crate::display::{LINE_LENGTH, LINES};
 use crate::gb::*;
 use crate::mbc::MbcType;
 use crate::model::Model;
@@ -562,6 +563,136 @@ impl Gb {
                 self.increase_tima();
             }
         }
+    }
+}
+
+/// The first multiple of `m` (a power of two, at most 0x10000) above `value`.
+fn next_multiple(value: u32, m: u32) -> u32 {
+    (value / m + 1) * m
+}
+
+// Not in SameBoy: the halted CPU's quiet stretches.
+impl Gb {
+    /// How many whole halted steps of `cpu_run` (4 CPU cycles each: two
+    /// `advance_cycles(2)` on the DMG, one `advance_cycles(4)` on the CGB) can pass
+    /// from now in which nothing can end the halt or be seen: no interrupt flag is
+    /// set, the display runs none of its states (so there is no vblank, STAT
+    /// change or HDMA), the timer does nothing but count DIV and TIMA up (no TIMA
+    /// overflow, no DIV-APU event, no serial bit), and the joypad, the speed switch,
+    /// the infrared port and the RTC are still. 0 when anything is not simple.
+    ///
+    /// In such a step only counters move, so what happens in the step after them
+    /// is what the exact code does. The bound may be too early, never too late:
+    /// each part gives the last cycle before it could act, and the step that
+    /// reaches it is run in full.
+    pub(crate) fn halt_quiet_steps(&self) -> u32 {
+        // The CPU: halted and settled, with nothing that wakes it pending.
+        if !self.halted
+            || self.stopped
+            || self.just_halted
+            || self.ime_toggle
+            || self.pending_cycles != 0
+            || self.interrupt_enable & self.io_registers[IO_IF as usize] & 0x1F != 0
+        {
+            return 0;
+        }
+        if self.speed_switch_countdown != 0
+            || self.speed_switch_halt_countdown != 0
+            || self.speed_switch_freeze != 0
+        {
+            return 0;
+        }
+        if !self.joypad_is_stable || self.inputs_changed {
+            return 0;
+        }
+
+        // The timer: settled in its loop, with exactly one tick every 4 cycles
+        // (div_cycles in -3..=0 at state 2), so step n ticks the n-th time.
+        if self.div_state != 2
+            || self.div_cycles <= -4
+            || self.div_cycles > 0
+            || self.tima_reload_state != TIMA_RUNNING
+            || self.apu.pending_envelope_tick
+        {
+            return 0;
+        }
+        let div = self.div_counter as u32;
+        let ticks_to = |value: u32| (value - div).div_ceil(4);
+        // Both edges of the DIV-APU bit are APU events.
+        let apu_bit = if self.cgb_double_speed { 0x2000 } else { 0x1000 };
+        let mut event_tick = ticks_to(next_multiple(div, apu_bit));
+        let tac = self.io_registers[IO_TAC as usize];
+        if tac & 4 != 0 {
+            // TIMA counts on each falling edge of its bit, and overflows on the
+            // (256 - TIMA)-th.
+            let period = TAC_TRIGGER_BITS[(tac & 3) as usize] as u32 * 2;
+            let overflow = next_multiple(div, period)
+                + (0xFF - self.io_registers[IO_TIMA as usize] as u32) * period;
+            event_tick = event_tick.min(ticks_to(overflow));
+        }
+        if self.io_registers[IO_SC as usize] & 0x81 == 0x81 && self.serial_mask != 0 {
+            event_tick = event_tick.min(ticks_to(next_multiple(div, self.serial_mask as u32 * 2)));
+        }
+        let mut steps = event_tick - 1;
+
+        // The display, in its own units (8 MHz): 8 a step, 4 in double speed.
+        let unit: i64 = if self.cgb_double_speed { 4 } else { 8 };
+        if self.wy_check_scheduled && !self.wy_triggered {
+            return 0;
+        }
+        if self.delayed_glitch_hblank_interrupt && (self.current_line as u32) < LINES {
+            return 0;
+        }
+        let display_cycles = self.display_cycles as i64;
+        // Sleeping, it acts when display_cycles becomes positive; at a batch
+        // point, when it reaches the batch's length.
+        let threshold: i64 = match self.display_state {
+            5 => 80 * 2,
+            3 => self.mode3_batching_length as i64 * 2,
+            _ => 1,
+        };
+        let mut display_room = threshold - 1 - display_cycles;
+        if self.io_registers[IO_LCDC as usize] & LCDC_ENABLE != 0 {
+            // display_run's end-of-line check.
+            display_room = display_room
+                .min((LINE_LENGTH * 2) as i64 - self.cycles_for_line as i64 * 2 - display_cycles);
+        }
+        if display_room < unit {
+            return 0;
+        }
+        steps = steps.min((display_room / unit) as u32);
+
+        // The infrared port, while it senses.
+        if (self.model <= Model::CgbE && self.cgb_mode)
+            || self.cartridge_type.mbc_type == MbcType::Huc1
+            || self.cartridge_type.mbc_type == MbcType::Huc3
+        {
+            let is_sensing = (self.io_registers[IO_RP as usize] & 0xC0) == 0xC0
+                || (self.cartridge_type.mbc_type == MbcType::Huc1 && self.huc1.ir_mode)
+                || (self.cartridge_type.mbc_type == MbcType::Huc3 && self.huc3.mode == 0xE);
+            if is_sensing {
+                return 0;
+            }
+        }
+
+        // The RTC, up to its next second.
+        if (self.cartridge_type.mbc_type == MbcType::Huc3 || self.cartridge_type.has_rtc)
+            && !(self.cartridge_type.mbc_type != MbcType::Huc3
+                && (self.rtc_real.data[RTC_HIGH] & 0x40) != 0)
+        {
+            let rtc_second_length = if self.rtc_second_length != 0 {
+                self.rtc_second_length
+            } else {
+                self.get_unmultiplied_clock_rate().wrapping_mul(2)
+            };
+            let rtc_room = rtc_second_length as i64 - 1 - self.rtc_cycles as i64;
+            if rtc_room < unit {
+                return 0;
+            }
+            steps = steps.min((rtc_room / unit) as u32);
+        }
+
+        steps
     }
 }
 
