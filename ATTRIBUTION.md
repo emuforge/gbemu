@@ -73,4 +73,5 @@ programs (`crates/gbemu-core/src/boot/`) are written by us, from:
 | [Pan Docs](https://github.com/gbdev/pandocs), at `e57f18d` | the gbdev community | CC0 | facts about the hardware, and the boot programs |
 | [Mooneye Test Suite](https://github.com/Gekkio/mooneye-test-suite), build `mts-20260714-0944-31510e1` | Joonas Javanainen | MIT | test programs, run from outside this repository |
 | [dmg-acid2](https://github.com/mattcurrie/dmg-acid2) `v1.0` and [cgb-acid2](https://github.com/mattcurrie/cgb-acid2) `v1.1` | Matt Currie | MIT | test programs for the picture |
+| [SingleStepTests' sm83 set](https://github.com/SingleStepTests/sm83), at `f9c30210245dd691661db39f5ace022c465ecc2f` | the SingleStepTests project | MIT | 500,000 cases that test the processor, read from outside this repository (`CHIP_TESTS`) |
 | [rgbds](https://github.com/gbdev/rgbds) | its authors | MIT | assembles the boot programs (`tools/boot.sh`); not part of a build |
