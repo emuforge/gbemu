@@ -126,6 +126,14 @@ impl Gb {
             || (self.cartridge_type.mbc_type == MbcType::Huc1 && self.huc1.ir_mode)
             || (self.cartridge_type.mbc_type == MbcType::Huc3 && self.huc3.mode == 0xE);
 
+        // Not sensing, with both counts at 0: the code below keeps them at 0 (each is
+        // lowered and clamped to 0), and `input` ends false, so only
+        // `effective_ir_input` is set. `ir_noise` changes nothing.
+        if !is_sensing && self.ir_warmup == 0 && self.ir_decay == 0 {
+            self.effective_ir_input = false;
+            return;
+        }
+
         let mut input =
             self.infrared_input || self.cart_ir || (self.io_registers[IO_RP as usize] & 1) != 0;
         if is_sensing {
