@@ -1,0 +1,23 @@
+[package]
+name = "gbemu-lab"
+description = "The gbemu compatibility lab: games run without a window, unattended."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+# For reading a game from a file or a .zip. The same commit as the app's.
+forge-app = { git = "https://github.com/emuforge/forge", rev = "42a17923443732be0a3274acc9b04e621eda21a6" }
+# The whole lab of a stepped console.
+forge-sweep = { git = "https://github.com/emuforge/forge", rev = "42a17923443732be0a3274acc9b04e621eda21a6" }
+# The model that the app's Auto chooses, so that the lab plays a game on the same one.
+gbemu = { path = "../gbemu", default-features = false }
+gbemu-core = { path = "../../crates/gbemu-core" }

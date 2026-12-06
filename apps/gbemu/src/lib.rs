@@ -105,10 +105,14 @@ fn model_for(setting: i32, rom: &[u8]) -> Model {
     match setting {
         1 => Model::DmgB,
         2 => Model::CgbE,
-        // The header's byte at $0143 has bit 7 for a game that is made for the Color.
-        _ if rom.get(0x143).is_some_and(|flag| flag & 0x80 != 0) => Model::CgbE,
-        _ => Model::DmgB,
+        _ => auto_model(rom),
     }
+}
+
+/// The model that Auto plays a game on, which the lab chooses too: the Color for a game whose
+/// header's byte at $0143 has bit 7, as one made for the Color has, and the Game Boy for the others.
+pub fn auto_model(rom: &[u8]) -> Model {
+    if rom.get(0x143).is_some_and(|flag| flag & 0x80 != 0) { Model::CgbE } else { Model::DmgB }
 }
 
 /// The sound's rate, in samples a second for each side.
