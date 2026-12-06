@@ -174,6 +174,14 @@ pub(crate) const UNSAVED: &[(&str, Kept)] = &[
     ("random_seed", Kept::In(*b"MORE")),
     ("random_enabled", Kept::Setting),
     ("camera_noise_seed", Kept::In(*b"MORE")),
+    // What the boot program left in the palettes, which the colours go back to at
+    // Auto: from the run, so in the state.
+    ("compatibility_palettes", Kept::In(*b"MORE")),
+    // The player's choice of colours, which the front end sets.
+    ("compatibility_choice", Kept::Setting),
+    // For developer tools only, and noted again when they ask.
+    ("boot_writes", Kept::PerCall),
+    ("step_clock", Kept::In(*b"MORE")),
 ];
 
 // The types of the fields, as forge's Stateful: every field is named, so that one
@@ -437,6 +445,22 @@ impl Gb {
             io.io(&mut self.random_seed);
             io.io(&mut self.camera_noise_seed);
             io.io(&mut self.apu_output.square_sweep_disable_stepping);
+            let mut kept = self.compatibility_palettes.is_some();
+            let (background, objects) =
+                self.compatibility_palettes.unwrap_or(([0; 0x40], [0; 0x40]));
+            let (mut background, mut objects) = (background.to_vec(), objects.to_vec());
+            io.io(&mut kept);
+            io.blob(&mut background);
+            io.blob(&mut objects);
+            if io.loading() {
+                match (<[u8; 0x40]>::try_from(background), <[u8; 0x40]>::try_from(objects)) {
+                    (Ok(background), Ok(objects)) => {
+                        self.compatibility_palettes = kept.then_some((background, objects));
+                    }
+                    _ => io.fail("the boot program's palettes are not 64 bytes each"),
+                }
+            }
+            io.io(&mut self.step_clock);
         });
         io.section(*b"SND ", version(*b"SND "), |io, _| {
             // The filters' state means something only at the same sample rate. At
@@ -475,6 +499,9 @@ impl Gb {
             self.palette_changed(true, i * 2);
         }
         self.wait_pass = WaitPass::NEW;
+        // The colours of a game for the monochrome models are the player's choice
+        // now, which is a setting, and not the one that the state was saved with.
+        self.show_compatibility_palettes();
     }
 
     /// Checks a state that was loaded into this console, which had `before`'s
@@ -768,7 +795,7 @@ mod tests {
             ("RTC ", 13138129918043096334),
             ("VIDE", 11028458207525072048),
             ("MEM ", 778007284096454906),
-            ("MORE", 10843768467616681795),
+            ("MORE", 17522480648927604950),
             ("SND ", 6316903408578227822),
             ("PICT", 5712371039588368273),
             ("SUM ", 14882890877704582421),

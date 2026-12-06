@@ -2,6 +2,7 @@
 ; (Pan Docs, "Hardware Registers", CC0), each written with ldh.
 DEF rJOYP EQU $FF00
 DEF rDIV  EQU $FF04
+DEF rIF   EQU $FF0F
 DEF rNR11 EQU $FF11
 DEF rNR12 EQU $FF12
 DEF rNR13 EQU $FF13
@@ -9,6 +10,7 @@ DEF rNR14 EQU $FF14
 DEF rNR50 EQU $FF24
 DEF rNR51 EQU $FF25
 DEF rNR52 EQU $FF26
+DEF WAVE  EQU $FF30
 DEF rLCDC EQU $FF40
 DEF rLY   EQU $FF44
 DEF rBGP  EQU $FF47
@@ -20,6 +22,8 @@ DEF rBGPD EQU $FF69
 DEF rOBPI EQU $FF6A
 DEF rOBPD EQU $FF6B
 DEF rOPRI EQU $FF6C
+DEF rSVBK EQU $FF70
+DEF rIE   EQU $FFFF
 
 ; The cartridge's header (Pan Docs, "The Cartridge Header").
 DEF HEADER_TITLE        EQU $0134
@@ -33,9 +37,10 @@ DEF HEADER_CHECKSUM     EQU $014D
 ; PC = $0100, from Mooneye's boot_hwio tests on the consoles): NR52 reads $F1, so channel 1
 ; is on; NR11 reads $BF (duty 2), NR12 $F3, NR14 $BF, NR50 $77, NR51 $F3. Channel 1 is
 ; started at period $7FF, which is 131 kHz and not heard: we have no start-up sound. Its volume
-; is 0 by the hand-off on the Color (PCM12 reads $00, Mooneye's boot_hwio-C): NR12's envelope
-; takes it from 15 to 0 in steps of 3/64 s, and wait_frames lets that happen. (Writing NR12 while
-; the channel runs changes the volume differently on each model, so it is not done.)
+; is 0 at the hand-off (PCM12 reads $00 on the Color, Mooneye's boot_hwio-C; and in every game
+; watched on both consoles): NR12's envelope takes it from 15 to 0 in steps of 3/64 s, and both
+; programs wait for that. (Writing NR12 while the channel runs changes the volume differently on
+; each model, so it is not done.)
 MACRO clear_vram_and_sound
     xor a
     ld hl, $8000
@@ -74,9 +79,9 @@ MACRO wait_line
     jr nz, .line\@
 ENDM
 
-; Waits 45 frames (0.75 s), so that channel 1's envelope has gone down to 0.
+; Waits \1 frames, so that channel 1's envelope has gone down to 0.
 MACRO wait_frames
-    ld d, 45
+    ld d, \1
 .frame\@
     wait_line 143
     wait_line 144
@@ -84,12 +89,12 @@ MACRO wait_frames
     jr nz, .frame\@
 ENDM
 
-; The hand-off's timing, with the screen on. At $0100 the original has been drawing for a long
-; time: IF has VBlank's flag ($E1), LY reads $00 with STAT $85 (the end of line 153), and on the
-; DMG DIV reads $AB (the same table, and Mooneye's boot_div test). So: a VBlank, then a fixed time
-; from the start of line 57, when DIV is cleared, to the hand-off. TIMING_PRE and TIMING_PAD are in M-cycles.
+; The monochrome model's hand-off timing, with the screen on. At $0100 the original has been
+; drawing for a long time: IF has VBlank's flag ($E1), and LY reads $00 with STAT $85 (the end of
+; line 153). So: TIMING_FRAMES frames, a VBlank, then a fixed time from the start of line 57, when
+; DIV is cleared, to the hand-off (dmg.asm). TIMING_PRE and TIMING_PAD are in M-cycles.
 MACRO timed_handoff
-    wait_frames
+    wait_frames TIMING_FRAMES
     wait_line 144
     wait_line 57
     REPT TIMING_PRE

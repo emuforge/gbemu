@@ -30,6 +30,9 @@ rewind, fast forward, screenshots and button mapping are forge's
 - **Game Boy screen:** the shades of the monochrome models: olive green, greyscale, the Game Boy
   Pocket's or the Game Boy Light's.
 - **Color screen:** the [colour correction](hw/ppu.md#colours), "Modern, balanced" at first.
+- **Game Boy games on the Color:** the colours of a game for the monochrome models played on the
+  Color: Auto (those that the console's own boot program chooses for it), or one of the twelve that
+  the console offers by buttons held at power on ([the player's choice](hw/boot.md#the-players-choice)).
 
 Battery saves are written when the game has written to its RAM. `apps/gbemu-libretro` is the libretro
 core, one line over the app's core with forge's adapter, and each release publishes it for Linux.
@@ -64,9 +67,12 @@ and what is missing here. Take a row out when a test shows that it is kept.
 - **Not given by a front end:** a picture for the Pocket Camera (its sensor sees noise), a tilt for
   the MBC7 (it reads level), and moving a cartridge's clock on to the host's
   time (it counts only while the console runs).
-- **The boot programs:** on the Color, DIV, LY and STAT at the hand-off are not the original's yet
-  (`boot_div-cgbABCDE` does not pass), and video memory is left empty where the original leaves its
-  logo ([the boot programs](hw/boot.md#not-matched-yet)).
+- **The boot programs:** at the hand-off, high RAM (`$FF80-$FFEF`) is not left as the original
+  leaves it with its own variables, and video memory is left empty where the original leaves its
+  logo. Some games read what is left there before they write it, and their pictures then differ
+  from those with the original
+  ([the boot programs](hw/boot.md)). The Pocket's, the Color's revision 0 and the Advance's own
+  boot programs were not watched, and those models get ours as they are.
 - **The PPU's odd mode**, after a switch to normal speed with the screen on, is not emulated, as in
   SameBoy.
 - The Bandai TAMA5 cartridge is not supported.

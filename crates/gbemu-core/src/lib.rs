@@ -22,6 +22,8 @@
 mod apu;
 pub mod boot;
 mod camera;
+mod choices;
+mod compatibility;
 mod cpu;
 mod display;
 mod gb;
@@ -31,8 +33,12 @@ mod memory;
 mod model;
 mod random;
 mod rumble;
+mod snapshot;
 mod state;
 mod timing;
+
+pub use choices::{CHOICES, Colours, NAMES};
+pub use snapshot::Snapshot;
 
 use core::fmt;
 
@@ -186,6 +192,19 @@ impl DmgPalette {
     }
 }
 
+/// The console's memories, for [`GameBoy::copy_memory`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Memory {
+    /// Video memory, both banks.
+    Video,
+    /// Object memory.
+    Object,
+    /// Work memory, all banks.
+    Work,
+    /// High memory, `$FF80-$FFFE`.
+    High,
+}
+
 /// What the core refuses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -236,8 +255,9 @@ fn check_boot_rom(model: Model, boot_rom: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// A Game Boy or Game Boy Color, with or without a cartridge.
-#[cfg_attr(test, derive(Clone))]
+/// A Game Boy or Game Boy Color, with or without a cartridge. A clone is a copy that goes on by
+/// itself.
+#[derive(Clone)]
 pub struct GameBoy {
     gb: Box<Gb>,
     model: Model,
@@ -369,6 +389,15 @@ impl GameBoy {
         self.gb.set_color_correction_mode(mode.internal());
     }
 
+    /// Sets the colours of a game made for the monochrome models on the Color: one of [`CHOICES`],
+    /// which the console offers for buttons held at power on, or `None` for those that the boot
+    /// program gives the game by its header. They are seen at once; a game for the Color, and the
+    /// monochrome models, keep their own.
+    pub fn set_monochrome_colours(&mut self, colours: Option<&Colours>) {
+        let choice = colours.map(|c| [c.background, c.objects[0], c.objects[1]]);
+        self.gb.set_compatibility_choice(choice);
+    }
+
     /// Sets the shades of the monochrome models' screen.
     pub fn set_dmg_palette(&mut self, palette: DmgPalette) {
         self.gb.set_palette(Some(palette.internal()));
@@ -447,6 +476,73 @@ impl GameBoy {
         let mut io = StateIo::load(body);
         self.gb.state(&mut io, self.game, self.model.internal());
         io.failed().map_or(Ok(()), |why| Err(why.to_owned()))
+    }
+
+    /// Runs one step of the CPU, an instruction or an interrupt's entry, with these buttons held,
+    /// and gives how long it took, in the units of [`Snapshot::clock`]. For developer tools: a
+    /// step can end in the middle of a frame, and its sound is not kept.
+    pub fn step(&mut self, buttons: u8) -> u32 {
+        self.gb.set_key_mask(buttons);
+        self.gb.apu_output.samples.clear();
+        self.gb.run()
+    }
+
+    /// The time since power on, in the units of [`Snapshot::clock`].
+    pub fn clock(&self) -> u64 {
+        self.gb.step_clock
+    }
+
+    /// Whether the boot ROM is still mapped: until its write to `$FF50`, after which the game
+    /// runs from `$0100`.
+    pub fn boot_rom_mapped(&self) -> bool {
+        !self.gb.boot_rom_finished
+    }
+
+    /// What the console is now, for developer tools.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot::of(&self.gb)
+    }
+
+    /// From now on, and until [`GameBoy::take_boot_writes`], notes each write of the CPU while
+    /// the boot ROM is mapped, for developer tools.
+    pub fn note_boot_writes(&mut self) {
+        self.gb.boot_writes.get_or_insert_with(Vec::new);
+    }
+
+    /// The writes noted since [`GameBoy::note_boot_writes`], which stops noting them: when, in
+    /// the units of [`Snapshot::clock`], where and what.
+    pub fn take_boot_writes(&mut self) -> Vec<(u64, u16, u8)> {
+        self.gb.boot_writes.take().unwrap_or_default()
+    }
+
+    /// For developer tools: what one memory holds.
+    pub fn memory(&self, memory: Memory) -> &[u8] {
+        match memory {
+            Memory::Video => &self.gb.vram,
+            Memory::Object => &self.gb.oam,
+            Memory::Work => &self.gb.ram,
+            Memory::High => &self.gb.hram,
+        }
+    }
+
+    /// For developer tools: puts `from`'s contents of one memory into this console's, to see what
+    /// a difference there does to the game.
+    pub fn copy_memory(&mut self, memory: Memory, from: &GameBoy) {
+        self.copy_bytes(memory, from, 0..usize::MAX);
+    }
+
+    /// For developer tools: puts `from`'s bytes at these offsets of one memory into this console's.
+    pub fn copy_bytes(&mut self, memory: Memory, from: &GameBoy, offsets: core::ops::Range<usize>) {
+        let (to, from) = (&mut self.gb, &from.gb);
+        let (to, from): (&mut [u8], &[u8]) = match memory {
+            Memory::Video => (&mut to.vram, &from.vram),
+            Memory::Object => (&mut to.oam, &from.oam),
+            Memory::Work => (&mut to.ram, &from.ram),
+            Memory::High => (&mut to.hram, &from.hram),
+        };
+        let end = offsets.end.min(to.len()).min(from.len());
+        let start = offsets.start.min(end);
+        to[start..end].copy_from_slice(&from[start..end]);
     }
 
     /// A hash of the console's memory: work RAM, high RAM, video RAM, OAM and the

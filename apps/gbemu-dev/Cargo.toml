@@ -12,7 +12,16 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# For developers only, off by default and in no build that is published: `--firmware` runs a dump
+# of the developer's own console's boot ROM in place of ours, watched where it meets the game
+# (docs/development.md, "Watching the original"; the harness's guides/firmware.md).
+firmware = ["dep:forge-firmware"]
+
 [dependencies]
 # For reading a game from a file or a .zip. The same commit as the app's.
 forge-app = { git = "https://github.com/emuforge/forge", rev = "6ac5cb73d6dbe6d1d1b2c5638c56b879e3a53301" }
 gbemu-core = { path = "../../crates/gbemu-core" }
+serde_json = "1"
+# Only with the `firmware` feature.
+forge-firmware = { git = "https://github.com/emuforge/forge", rev = "6ac5cb73d6dbe6d1d1b2c5638c56b879e3a53301", optional = true }

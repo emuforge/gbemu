@@ -829,6 +829,21 @@ gb_struct! {
             random_enabled: bool = false,
             /// `noise_seed` in camera.c.
             camera_noise_seed: u32 = 0,
+
+            // Not in SameBoy: what the Color shows a game for the monochrome models in.
+            /// The palettes that the boot program left at the hand-off, background then objects,
+            /// when the game runs in the Color's monochrome mode: what "auto" goes back to.
+            compatibility_palettes: Option<([u8; 0x40], [u8; 0x40])> = None,
+            /// The player's choice of colours for such a game, in place of the boot program's: the
+            /// background's palette 0 and the objects' palettes 0 and 1.
+            compatibility_choice: Option<[[u16; 4]; 3]> = None,
+
+            // Not in SameBoy: for developer tools (`GameBoy::note_boot_writes`).
+            /// Each write of the CPU while the boot ROM is mapped, when noted: its time in
+            /// 8 MHz units since power on, its address and its value.
+            boot_writes: Option<Vec<(u64, u16, u8)>> = None,
+            /// The time since power on, in 8 MHz units, up to the start of the step that runs.
+            step_clock: u64 = 0,
         }
     }
 }
@@ -1278,6 +1293,8 @@ impl Gb {
         // Left out: the Super Game Boy's intro animation, and the debugger.
         self.cycles_since_run = 0;
         self.cpu_run();
+        // Not in SameBoy: the time since power on, for developer tools.
+        self.step_clock += u64::from(self.cycles_since_run);
         if self.vblank_just_occured {
             self.update_faux_analog();
             // Left out: the debugger's async commands and rewind.
@@ -1584,6 +1601,8 @@ impl Gb {
         // states).
         // Not in SameBoy: no pass of a loop has been seen.
         self.wait_pass = crate::timing::WaitPass::NEW;
+        // Not in SameBoy: the clock of developer tools starts again at power on.
+        self.step_clock = 0;
 
         self.reset_mbc();
 
