@@ -18,6 +18,9 @@ usage: gbemu-dev COMMAND GAME [options]
   verify   hashes of each frame's memory, picture, sound and state, 8 bytes each, to --out
   core     a hash of each frame's memory and state, 8 bytes, to --out (--headless changes nothing yet)
   shot     pictures after the frames --at (with commas), to --out-N.ppm
+  reload   saves states along the run and loads each, into a console that has run on and drawn
+           something else or into a new one, then compares every frame after it with the run
+           that never stopped; fails at the first that differs
 
   --frames N   how many frames (600, or those of --random)
   --random N   N frames with buttons that look random, and are the same each time: Start for
@@ -205,6 +208,10 @@ fn run(command: &str, game: &Path, options: &Options) -> Result<(), String> {
             file.flush().map_err(|e| e.to_string())?;
             println!("{} frames", options.frames);
         }
+        "reload" => {
+            let checked = reload(options, &new)?;
+            println!("{checked} frames after loading were the same");
+        }
         _ => {
             for frame in 0..options.frames {
                 gb.run_frame(held(options, frame));
@@ -221,13 +228,61 @@ fn run(command: &str, game: &Path, options: &Options) -> Result<(), String> {
     Ok(())
 }
 
+/// Saves a state every `period` frames (a quarter of the run, at most 500), loads it into a
+/// console that ran 90 frames on from there, or into a new one, and compares the 60 frames after
+/// it with the console that saved it: the picture, the sound, the memory and the whole state.
+/// Says how many frames were compared.
+fn reload(options: &Options, new: &dyn Fn() -> Result<GameBoy, String>) -> Result<u32, String> {
+    let period = (options.frames / 4).clamp(1, 500);
+    let (mut old, mut other) = (new()?, new()?);
+    let (mut frame, mut checked, mut point) = (0, 0, 0);
+    while frame < options.frames {
+        old.run_frame(held(options, frame));
+        frame += 1;
+        if frame % period != 0 || frame == options.frames {
+            continue;
+        }
+        let state = old.save_state();
+        point += 1;
+        let mut loaded = if point % 2 == 0 {
+            (frame..(frame + 90).min(options.frames))
+                .for_each(|f| other.run_frame(held(options, f)));
+            other
+        } else {
+            new()?
+        };
+        loaded.load_state(&state).map_err(|e| format!("the state of frame {frame}: {e}"))?;
+        if loaded.save_state() != state {
+            return Err(format!("the state of frame {frame} is not the same after loading"));
+        }
+        for f in frame..(frame + 60).min(options.frames) {
+            old.run_frame(held(options, f));
+            loaded.run_frame(held(options, f));
+            let same = old.frame() == loaded.frame()
+                && old.samples().eq(loaded.samples())
+                && old.memory_hash() == loaded.memory_hash()
+                && old.state_hash() == loaded.state_hash();
+            if !same {
+                return Err(format!("frame {f} differs, after the state of frame {frame}"));
+            }
+            checked += 1;
+        }
+        frame = (frame + 60).min(options.frames);
+        if old.save_state() != loaded.save_state() {
+            return Err(format!("the whole state differs at frame {frame}"));
+        }
+        other = loaded;
+    }
+    Ok(checked)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (Some(command), Some(game)) = (args.first(), args.get(1)) else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    if !matches!(command.as_str(), "run" | "verify" | "core" | "shot") {
+    if !matches!(command.as_str(), "run" | "verify" | "core" | "shot" | "reload") {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }

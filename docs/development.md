@@ -31,6 +31,20 @@ gbemu-dev compare GAME --firmware DUMP --frames 2400
 
 Over many games, forge's `tools/firmware.py` ranks the routines by how many games ours changes.
 
+## Savestates
+
+A savestate has to make a console go on exactly as the one that saved it. `gbemu-dev reload GAME`
+saves states along a run, loads each into a console that has run on or into a new one, and compares
+every frame after it (picture, sound, memory and the whole state) with the run that never stopped.
+Over many games, forge's `tools/builds.py reload` runs it for each:
+
+```
+python3 FORGE/tools/builds.py reload target/release/gbemu-dev CASES.json --jobs 8
+```
+
+A damaged state must never make the core panic: a test loads states with each byte changed, on every
+kind of cartridge and both kinds of console, and runs a frame of each that is taken.
+
 ## This documentation
 
 It is the Markdown in `docs/`, and emuforge.org makes the pages. The harness says
