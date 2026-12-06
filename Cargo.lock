@@ -747,6 +747,7 @@ dependencies = [
 name = "gbemu-core"
 version = "0.1.0"
 dependencies = [
+ "forge-state",
  "libm",
 ]
 

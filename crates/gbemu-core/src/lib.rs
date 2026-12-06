@@ -11,7 +11,8 @@
 //! The game is given as bytes with [`GameBoy::load_rom`], and battery saves go in
 //! and out as bytes. [`GameBoy::run_frame`] runs the console to its next frame
 //! with the buttons held; then [`GameBoy::frame`] has the picture and
-//! [`GameBoy::samples`] the sound of that frame.
+//! [`GameBoy::samples`] the sound of that frame. [`GameBoy::save_state`] and
+//! [`GameBoy::load_state`] keep and restore all of it between two frames.
 #![forbid(unsafe_code)]
 // Until the port is complete.
 #![allow(dead_code, unused)]
@@ -30,11 +31,13 @@ mod memory;
 mod model;
 mod random;
 mod rumble;
+mod state;
 mod timing;
 
 use core::fmt;
 
 use display::{Color, ColorCorrectionMode, Palette};
+use forge_state::StateIo;
 use gb::{Gb, LCDC_PERIOD};
 
 /// The width of the picture, in pixels.
@@ -234,9 +237,12 @@ fn check_boot_rom(model: Model, boot_rom: &[u8]) -> Result<(), Error> {
 }
 
 /// A Game Boy or Game Boy Color, with or without a cartridge.
+#[cfg_attr(test, derive(Clone))]
 pub struct GameBoy {
     gb: Box<Gb>,
     model: Model,
+    /// The CRC-32 of the ROM as loaded, which names the game in a savestate.
+    game: u32,
 }
 
 impl GameBoy {
@@ -249,7 +255,8 @@ impl GameBoy {
         gb.load_boot_rom_from_buffer(boot_rom);
         gb.random_seed(seed);
         gb.reset();
-        Ok(GameBoy { gb, model })
+        let game = gb.get_rom_crc32();
+        Ok(GameBoy { gb, model, game })
     }
 
     /// The model.
@@ -277,6 +284,7 @@ impl GameBoy {
         }
         self.gb.load_rom_from_buffer(rom);
         self.gb.reset();
+        self.game = self.gb.get_rom_crc32();
         Ok(())
     }
 
@@ -374,6 +382,48 @@ impl GameBoy {
         self.gb.clear_battery_dirty();
     }
 
+    /// **A savestate:** all that changes as the console runs, so that a console
+    /// with the same game and model that loads it goes on as this one does. It has
+    /// the cartridge's battery RAM, and nothing of the game's ROM, which it names
+    /// by its CRC-32. Save it between two frames.
+    pub fn save_state(&mut self) -> Vec<u8> {
+        let mut io = StateIo::save();
+        self.gb.state(&mut io, self.game, self.model.internal());
+        state::seal(io.into_bytes())
+    }
+
+    /// **Goes on from a savestate** that [`GameBoy::save_state`] made, of this
+    /// game on this model, by this build or an older one. The cartridge's battery
+    /// RAM becomes the state's. A state that cannot be used changes nothing.
+    ///
+    /// # Errors
+    /// Why it cannot be used, in words for the player: another game's, another
+    /// model's, from a newer build, or damaged.
+    pub fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let body = state::unseal(state)?;
+        let sizes = state::Sizes::of(&self.gb);
+        let mut before = StateIo::save();
+        self.gb.state(&mut before, self.game, self.model.internal());
+        let before = before.into_bytes();
+        let loaded = self.load_body(body.to_vec()).and_then(|()| self.gb.check_loaded(&sizes));
+        if let Err(why) = loaded {
+            // What was saved before is put back: a state of the console itself
+            // always loads.
+            let put_back = self.load_body(before);
+            debug_assert_eq!(put_back, Ok(()));
+            return Err(why);
+        }
+        self.gb.after_load();
+        Ok(())
+    }
+
+    /// Loads every section but the sum into the console, as they are.
+    fn load_body(&mut self, body: Vec<u8>) -> Result<(), String> {
+        let mut io = StateIo::load(body);
+        self.gb.state(&mut io, self.game, self.model.internal());
+        io.failed().map_or(Ok(()), |why| Err(why.to_owned()))
+    }
+
     /// A hash of the console's memory: work RAM, high RAM, video RAM, OAM and the
     /// cartridge's RAM. For tools that compare two builds frame by frame.
     pub fn memory_hash(&self) -> u64 {
@@ -383,8 +433,9 @@ impl GameBoy {
             .fold(FNV_START, |hash, part| fnv(hash, part))
     }
 
-    /// A hash of all that a savestate would keep: every field of SameBoy's saved
-    /// sections. Slow, and only for tools that compare two builds frame by frame.
+    /// A hash of every field of SameBoy's saved sections, which a savestate keeps
+    /// with the rest. Slow, and only for tools that compare two builds frame by
+    /// frame.
     pub fn state_hash(&self) -> u64 {
         let mut text = String::new();
         self.gb.write_saved_fields(&mut text);

@@ -387,8 +387,11 @@ pub(crate) struct Tpp1RtcSave {
 pub(crate) const RTC_EPOCH: u64 = 852_076_800;
 
 /// Declares [`Gb`] from its sections, and with it `Gb::zeroed` (SameBoy's
-/// `memset(gb, 0, sizeof(*gb))`), the [`Section`] names and `Gb::clear_section`
-/// (`memset(GB_GET_SECTION(gb, name), 0, GB_SECTION_SIZE(name))`). Every field is
+/// `memset(gb, 0, sizeof(*gb))`), the [`Section`] names, `Gb::clear_section`
+/// (`memset(GB_GET_SECTION(gb, name), 0, GB_SECTION_SIZE(name))`),
+/// [`SAVED_SECTIONS`] (every `section`; the `unsaved` one is last),
+/// `Gb::section_state`, which saves or loads the fields of a saved section in
+/// their order, and `Gb::UNSAVED_FIELDS`, the names of the others. Every field is
 /// written `name: Type = value it has after memset`.
 macro_rules! gb_struct {
     (
@@ -399,11 +402,15 @@ macro_rules! gb_struct {
                     $( $(#[$field_meta:meta])* $field:ident : $ty:ty = $zero:expr ),* $(,)?
                 }
             )*
+            unsaved {
+                $( $(#[$ufield_meta:meta])* $ufield:ident : $uty:ty = $uzero:expr ),* $(,)?
+            }
         }
     ) => {
         $(#[$struct_meta])*
         pub struct $name {
             $( $( $(#[$field_meta])* pub(crate) $field: $ty, )* )*
+            $( $(#[$ufield_meta])* pub(crate) $ufield: $uty, )*
         }
 
         /// SameBoy's `GB_SECTION`s, by their C names.
@@ -414,19 +421,28 @@ macro_rules! gb_struct {
                 #[doc = concat!("`GB_SECTION(", stringify!($section), ", ...)`.")]
                 $section,
             )*
+            /// `GB_SECTION(unsaved, ...)`: kept across resets, and not in SameBoy's
+            /// save states.
+            unsaved,
         }
+
+        /// The sections that a reset clears (`memset(gb, 0, GB_SECTION_OFFSET(unsaved))`)
+        /// and that SameBoy's save states keep, in their order. `reset_internal`
+        /// keeps `rtc` across a reset, as SameBoy does.
+        pub(crate) const SAVED_SECTIONS: &[Section] = &[$(Section::$section),*];
 
         impl $name {
             /// Every field as SameBoy's `memset(gb, 0, sizeof(*gb))` leaves it:
             /// zero, false, empty, or the enum's zero value.
             pub(crate) fn zeroed() -> Self {
-                Self { $( $( $field: $zero, )* )* }
+                Self { $( $( $field: $zero, )* )* $( $ufield: $uzero, )* }
             }
 
             /// Sets every field of one section as `zeroed` has it.
             pub(crate) fn clear_section(&mut self, section: Section) {
                 match section {
                     $( Section::$section => { $( self.$field = $zero; )* } )*
+                    Section::unsaved => { $( self.$ufield = $uzero; )* }
                 }
             }
 
@@ -435,28 +451,41 @@ macro_rules! gb_struct {
             /// builds apart. Slow, and only for tools that compare builds.
             pub(crate) fn write_saved_fields(&self, out: &mut String) {
                 use core::fmt::Write as _;
-                $(
-                    if SAVED_SECTIONS.contains(&Section::$section) {
-                        $( let _ = write!(out, "{:?};", self.$field); )*
-                    }
-                )*
+                $( $( let _ = write!(out, "{:?};", self.$field); )* )*
             }
+
+            /// Saves or loads every field of a section of [`SAVED_SECTIONS`], in
+            /// its order (`state.rs`). The `unsaved` section has none.
+            pub(crate) fn section_state(&mut self, section: Section, io: &mut forge_state::StateIo) {
+                match section {
+                    $( Section::$section => { $( forge_state::Stateful::state(&mut self.$field, io); )* } )*
+                    Section::unsaved => {}
+                }
+            }
+
+            /// The fields of a section of [`SAVED_SECTIONS`] as a state has them:
+            /// each one's name and how many bytes it takes. For tests that say
+            /// which field a byte of a state is.
+            #[cfg(test)]
+            pub(crate) fn section_fields(&mut self, section: Section) -> Vec<(&'static str, usize)> {
+                let mut fields = Vec::new();
+                match section {
+                    $( Section::$section => { $(
+                        let mut io = forge_state::StateIo::save();
+                        forge_state::Stateful::state(&mut self.$field, &mut io);
+                        fields.push((stringify!($field), io.into_bytes().len()));
+                    )* } )*
+                    Section::unsaved => {}
+                }
+                fields
+            }
+
+            /// The fields of the `unsaved` section, in order: `state.rs` says of
+            /// each whether a savestate keeps it, and why.
+            pub(crate) const UNSAVED_FIELDS: &[&str] = &[$(stringify!($ufield)),*];
         }
     };
 }
-
-/// The sections that a reset clears (`memset(gb, 0, GB_SECTION_OFFSET(unsaved))`),
-/// in their order. `reset_internal` keeps `rtc` across it, as SameBoy does.
-pub(crate) const SAVED_SECTIONS: [Section; 8] = [
-    Section::core_state,
-    Section::dma,
-    Section::mbc,
-    Section::hram,
-    Section::timing,
-    Section::apu,
-    Section::rtc,
-    Section::video,
-];
 
 gb_struct! {
     /// A Game Boy or Game Boy Color: SameBoy's `GB_gameboy_t`.
@@ -690,7 +719,7 @@ gb_struct! {
         }
 
         // Unsaved data: kept across resets. SameBoy's pointers are owned buffers.
-        section unsaved {
+        unsaved {
             // ROM
             /// The game, padded with 0xFF to `rom_size`.
             rom: Vec<u8> = Vec::new(),
@@ -1545,7 +1574,7 @@ impl Gb {
         // Left out: the accessory.
         self.update_clock_rate();
         // memset(gb, 0, GB_SECTION_OFFSET(unsaved)), keeping the rtc section.
-        for section in SAVED_SECTIONS {
+        for &section in SAVED_SECTIONS {
             if section != Section::rtc {
                 self.clear_section(section);
             }
