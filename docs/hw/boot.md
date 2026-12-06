@@ -10,7 +10,8 @@ unmapped by a write to `$FF50`, the last instruction it runs.
 no animation and no start-up sound.** What it matches, as exactly as watching the original shows
 it ([how](https://github.com/emuforge/harness/blob/main/guides/firmware.md)), is the state the
 game finds at `$0100`: the registers, the hardware, its timing, and on the Color its compatibility
-mode and the colours it chooses for monochrome games. **It does not lock out games:** where the
+mode and the colours it chooses for monochrome games. The player's choice of those colours, which
+the original takes from buttons held while it runs, is a setting. **It does not lock out games:** where the
 original stops at a header whose logo or checksum is wrong, ours starts the game. It is in
 `crates/gbemu-core/src/boot/`:
 
@@ -128,6 +129,38 @@ observations fit this rule, and fails when one does not. `cgb.asm` looks the hea
 - **Titles that were not watched:** Nintendo's games outside these sets, and homebrew that names
   Nintendo as licensee. The original's table can have an entry for them; ours gives them the
   colours of other licensees.
+
+### The player's choice
+
+Holding buttons while the original runs gives a monochrome game other colours. Watched with
+`gbemu-dev compare GAME --firmware DUMP --hold BUTTONS`, with each of the 256 sets of buttons held
+from power on, in Tetris (a Nintendo game) and Bomberman GB (another licensee's): 12 sets give the same
+colours in both games, which are not either game's own. The others give the game's own colours.
+They are the core's `CHOICES` (`crates/gbemu-core/src/choices.rs`, made by `tools/compatibility.py`
+from those runs), and the app's setting "Game Boy games on the Color": Auto, by the game, or one of
+these, by our names for them. The core writes the choice in place of the boot program's colours at
+the hand-off, and at once when it changes while a game runs; Auto brings back the boot program's.
+With each of the 12, Tetris, Bomberman GB and Super Mario Land show the same picture 600 frames
+after the hand-off as with the original and the buttons held (`gbemu-dev shot GAME --from-handoff
+--colours NAME`, and `--hold BUTTONS --firmware DUMP`).
+
+| Name | Buttons on the console | Background | Objects |
+|---|---|---|---|
+| Brown | Up | white, light brown, brown, black | the same |
+| Red | Up and A | white, pink, dark red, black | green; blue |
+| Dark brown | Up and B | cream, tan, olive, dark brown | brown |
+| Blue | Left | white, light blue, blue, black | red; green |
+| Dark blue | Left and A | white, lavender, dark blue, black | red; brown |
+| Grey | Left and B | white, light grey, dark grey, black | the same |
+| Pastel | Down | pale yellow, pink, light blue, black | the same |
+| Yellow and red | Down and A | white, yellow, red, black | the same |
+| Yellow and brown | Down and B | white, yellow, brown, black | blue; green |
+| Green and orange | Right | white, green, orange, black | the same |
+| Green and blue | Right and A | white, green, blue, black | red |
+| Inverted | Right and B | black, teal, yellow, white | the same |
+
+In the original, other directions held with these give one of them (Right over Left, Up over
+Down), and its time at the hand-off changes with the buttons; ours keeps the time of the game.
 
 ### The time
 

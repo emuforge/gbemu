@@ -1593,7 +1593,12 @@ impl Gb {
                 }
 
                 IO_BANK => {
+                    let mapped = !self.boot_rom_finished;
                     self.boot_rom_finished |= value & 1 != 0;
+                    // Not in SameBoy: the colours of a game for the monochrome models.
+                    if mapped && self.boot_rom_finished {
+                        self.keep_compatibility_palettes();
+                    }
                 }
 
                 IO_KEY0 => {

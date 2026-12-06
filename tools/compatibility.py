@@ -408,7 +408,15 @@ def write_choices(choices):
             f"        objects: [{fmt(o0)}, {fmt(o1)}],",
             "    },",
         ]
-    out += ["];", ""]
+    out += [
+        "];",
+        "",
+        "/// The choices' names, in the same order.",
+        f"pub const NAMES: [&str; {len(choices)}] = [",
+        *[f'    "{name}",' for name, _, _ in choices],
+        "];",
+        "",
+    ]
     CHOICES.write_text("\n".join(out), encoding="utf-8")
 
 

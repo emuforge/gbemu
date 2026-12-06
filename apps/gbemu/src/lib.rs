@@ -11,7 +11,9 @@ use forge_app::standalone::{
     Button, Console, Core, Emulator, Input, Opens, PLAYERS, Setting, Start, Values,
 };
 use gbemu_core::button as pad;
-use gbemu_core::{ColorCorrection, DmgPalette, GameBoy, Model, SCREEN_HEIGHT, SCREEN_WIDTH, boot};
+use gbemu_core::{
+    CHOICES, ColorCorrection, DmgPalette, GameBoy, Model, NAMES, SCREEN_HEIGHT, SCREEN_WIDTH, boot,
+};
 
 const fn button(name: &'static str, pad: &'static str) -> Button {
     Button { name, pad }
@@ -38,8 +40,21 @@ const BITS: [u8; 8] =
 const MODEL: usize = 0;
 const SHADES: usize = 1;
 const COLOURS: usize = 2;
+const MONOCHROME: usize = 3;
 
-static SETTINGS: [Setting; 3] = [
+/// The choices for a game for the monochrome models on the Color: as its header gives them, or one
+/// of the 12 that the console offers for buttons held at power on, by their colours.
+static MONOCHROME_COLOURS: [&str; NAMES.len() + 1] = {
+    let mut all = ["Auto, by the game"; NAMES.len() + 1];
+    let mut at = 0;
+    while at < NAMES.len() {
+        all[at + 1] = NAMES[at];
+        at += 1;
+    }
+    all
+};
+
+static SETTINGS: [Setting; 4] = [
     Setting {
         name: "model",
         label: "Model",
@@ -77,6 +92,15 @@ static SETTINGS: [Setting; 3] = [
         on_controls: false,
         excludes: "",
     },
+    Setting {
+        name: "monochrome_colours",
+        label: "Game Boy games on the Color",
+        values: Values::Choice(&MONOCHROME_COLOURS),
+        default: 0,
+        at_reset: false,
+        on_controls: false,
+        excludes: "",
+    },
 ];
 
 fn shades(value: i32) -> DmgPalette {
@@ -86,6 +110,11 @@ fn shades(value: i32) -> DmgPalette {
         3 => DmgPalette::Gbl,
         _ => DmgPalette::Dmg,
     }
+}
+
+/// The colours of the Monochrome setting's value: `None` for those of the boot program.
+fn monochrome_colours(value: i32) -> Option<&'static gbemu_core::Colours> {
+    usize::try_from(value).ok()?.checked_sub(1).and_then(|at| CHOICES.get(at))
 }
 
 fn colour_correction(value: i32) -> ColorCorrection {
@@ -154,6 +183,7 @@ impl Game {
         gb.set_sample_rate(SOUND_RATE);
         gb.set_dmg_palette(shades(settings[SHADES]));
         gb.set_color_correction(colour_correction(settings[COLOURS]));
+        gb.set_monochrome_colours(monochrome_colours(settings[MONOCHROME]));
         let battery = (gb.battery_size() > 0).then(|| gb.save_battery());
         Ok(Self { gb, data: game.to_vec(), sound: Vec::new(), battery })
     }
@@ -217,6 +247,7 @@ impl Console for Game {
         match setting {
             SHADES => self.gb.set_dmg_palette(shades(value)),
             COLOURS => self.gb.set_color_correction(colour_correction(value)),
+            MONOCHROME => self.gb.set_monochrome_colours(monochrome_colours(value)),
             _ => {}
         }
     }
@@ -278,6 +309,16 @@ mod tests {
             all | bit
         });
         assert_eq!(all, 0xFF);
+    }
+
+    #[test]
+    fn the_colours_of_monochrome_games_are_auto_then_each_choice_by_its_name() {
+        assert_eq!(MONOCHROME_COLOURS.len(), 13);
+        assert!(monochrome_colours(0).is_none());
+        for (at, name) in MONOCHROME_COLOURS.iter().enumerate().skip(1) {
+            assert_eq!(monochrome_colours(at as i32).map(|c| c.name), Some(*name));
+        }
+        assert!(monochrome_colours(13).is_none());
     }
 
     #[test]

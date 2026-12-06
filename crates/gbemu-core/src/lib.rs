@@ -21,6 +21,8 @@
 mod apu;
 pub mod boot;
 mod camera;
+mod choices;
+mod compatibility;
 mod cpu;
 mod display;
 mod gb;
@@ -33,6 +35,7 @@ mod rumble;
 mod snapshot;
 mod timing;
 
+pub use choices::{CHOICES, Colours, NAMES};
 pub use snapshot::Snapshot;
 
 use core::fmt;
@@ -337,6 +340,15 @@ impl GameBoy {
     /// shades are set with [`GameBoy::set_dmg_palette`].
     pub fn set_color_correction(&mut self, mode: ColorCorrection) {
         self.gb.set_color_correction_mode(mode.internal());
+    }
+
+    /// Sets the colours of a game made for the monochrome models on the Color: one of [`CHOICES`],
+    /// which the console offers for buttons held at power on, or `None` for those that the boot
+    /// program gives the game by its header. They are seen at once; a game for the Color, and the
+    /// monochrome models, keep their own.
+    pub fn set_monochrome_colours(&mut self, colours: Option<&Colours>) {
+        let choice = colours.map(|c| [c.background, c.objects[0], c.objects[1]]);
+        self.gb.set_compatibility_choice(choice);
     }
 
     /// Sets the shades of the monochrome models' screen.

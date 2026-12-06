@@ -33,6 +33,7 @@ gbemu-dev handoff GAME --firmware DUMP        # the original's state at the hand
 gbemu-dev compare GAME --firmware DUMP        # the original's and ours, field by field
 gbemu-dev compare GAME --firmware DUMP --hold down+b   # with buttons held during the boot
 gbemu-dev shot GAME --firmware DUMP --from-handoff --frames 600   # pictures after the hand-off
+gbemu-dev shot GAME --colours Grey --from-handoff --frames 600    # ours, with a player's choice
 ```
 
 `--firmware` names the dump by its SHA-1, when it is one of the known good dumps

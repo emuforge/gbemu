@@ -38,6 +38,8 @@ usage: gbemu-dev COMMAND GAME [options]
   --press F:B  hold buttons B (a, b, start, select, up, down, left, right, joined with +) from
                frame F for 10 frames; can be given more than once
   --hold B     hold buttons B from power on until the hand-off
+  --colours C  on the Color, a game for the monochrome models in one of the colour sets that a
+               player can choose, by its name (Grey, Inverted...), in place of its own
   --from-handoff  count the frames from the hand-off, not from power on
   --writes PATH   for handoff: the boot program's writes to the I/O registers, to PATH: the time
                in 8 MHz units since power on, the register and the value, one a line
@@ -53,6 +55,7 @@ struct Options {
     model: Option<Model>,
     presses: Vec<(u32, u8)>,
     hold: u8,
+    colours: Option<&'static gbemu_core::Colours>,
     from_handoff: bool,
     writes: Option<PathBuf>,
     firmware: Option<PathBuf>,
@@ -85,6 +88,7 @@ fn options(args: &[String]) -> Result<Options, String> {
         model: None,
         presses: Vec::new(),
         hold: 0,
+        colours: None,
         from_handoff: false,
         writes: None,
         firmware: None,
@@ -125,6 +129,11 @@ fn options(args: &[String]) -> Result<Options, String> {
                     .push((frame.parse().map_err(|e| format!("--press: {e}"))?, buttons(names)?));
             }
             "--hold" => options.hold = buttons(value()?)?,
+            "--colours" => {
+                let name = value()?;
+                let found = gbemu_core::CHOICES.iter().find(|c| c.name.eq_ignore_ascii_case(name));
+                options.colours = Some(found.ok_or(format!("no colours {name}"))?);
+            }
             "--from-handoff" => options.from_handoff = true,
             "--writes" => options.writes = Some(value()?.into()),
             "--firmware" => options.firmware = Some(value()?.into()),
@@ -277,6 +286,7 @@ fn run(command: &str, game: &Path, options: &Options) -> Result<(), String> {
     };
     let new = || {
         let mut gb = console(model, &boot_image, &rom)?;
+        gb.set_monochrome_colours(options.colours);
         while (options.hold != 0 || options.from_handoff) && gb.boot_rom_mapped() {
             gb.step(options.hold);
             if gb.clock() > BOOT_LIMIT {

@@ -65,11 +65,11 @@ programs (`crates/gbemu-core/src/boot/`) are written by us, from:
   developer's own consoles' boot ROMs, in the developer program
   ([how](https://github.com/emuforge/harness/blob/main/guides/firmware.md)), over the retail games
   of No-Intro's Game Boy and Game Boy Color sets: the registers, the hardware's state and its
-  timing, and on the Color the colours for monochrome games.
+  timing, and on the Color the colours for monochrome games and the 12 that a player can choose.
   They were never disassembled or traced inside. None of their bytes are in this repository but
   values that their hand-off shows: the colours in the Color's palette memory
-  (`crates/gbemu-core/src/boot/compatibility.inc`, made by `tools/compatibility.py` from the
-  observations), and wave memory's pattern of `$00` and `$FF`.
+  (`crates/gbemu-core/src/boot/compatibility.inc` and `crates/gbemu-core/src/choices.rs`, made by
+  `tools/compatibility.py` from the observations), and wave memory's pattern of `$00` and `$FF`.
   Their logo, sound and the variables they keep are not copied. Which byte of the title the Color
   tells games of one title sum apart by is what an agent knew of the original from its training,
   which the observations bear out but cannot single out. Watching cannot rule out that the original
