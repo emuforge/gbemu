@@ -27,8 +27,10 @@ commit, and what else helped.
 
 - **Its own boot programs.** On the Game Boy, emulators usually ask the player for the console's
   boot ROM, or bring one of their own. gbemu's are written by us, from what the console is seen to
-  do: they start the game at once, with no logo and no sound, and leave the registers and the
-  hardware as Nintendo's leaves them, as far as Mooneye's tests check. On the Color, a game made for
+  do: they start the game at once, with no logo and no sound, and leave the registers, the
+  hardware and its timing as Nintendo's leaves them where it hands over to the game. Watched in
+  3,115 games on the Color and 1,730 on the Game Boy, every field that was compared is the same,
+  but for memory that the original keeps for itself and its logo ([the boot programs](hw/boot.md)). On the Color, a game made for
   the monochrome models gets the colours that the console's own boot program chooses for it, found
   by watching that program from a developer's own console where it hands over to the game, and never
   by reading it. They do not lock out a game whose header is wrong ([the boot programs](hw/boot.md)).
