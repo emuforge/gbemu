@@ -220,6 +220,7 @@ impl Gb {
     }
 
     /// `GB_set_internal_div_counter`.
+    #[inline(always)]
     pub(crate) fn set_internal_div_counter(&mut self, value: u16) {
         /* TIMA increases when a specific high-bit becomes a low-bit. */
         let triggers = self.div_counter & !value;
