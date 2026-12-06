@@ -45,6 +45,76 @@ struct ObjectPixel {
     bg_priority: bool,
 }
 
+/// For each byte of a tile's row, its pixels' bits 2 apart, from bit 7 at bit 0
+/// to bit 0 at bit 14: with the other byte's shifted left by one, pixel i of the
+/// row is bits 2i and 2i + 1.
+const SPREAD: [u16; 256] = {
+    let mut spread = [0u16; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut i = 0;
+        while i < 8 {
+            if byte & (0x80 >> i) != 0 {
+                spread[byte] |= 1 << (2 * i);
+            }
+            i += 1;
+        }
+        byte += 1;
+    }
+    spread
+};
+
+/// The colors of a line that `render_line` draws at once.
+struct LineColors<'a> {
+    /// `background_palettes_rgb[pixel + (attributes & 7) * 4]`, the pixel through
+    /// BGP outside CGB mode, at `[(attributes & 7) * 4 + the tile's pixel]`.
+    background: [u32; 32],
+    /// `object_palettes_rgb[pixel + palette * 4]`, the pixel through OBP0 or
+    /// OBP1 outside CGB mode, at `[palette * 4 + the object's pixel]`.
+    object: [u32; 32],
+    /// The objects' pixels, when there are any.
+    objects: Option<&'a [ObjectPixel; 160 + 16]>,
+    /// LCDC's BG enable bit.
+    bg_enabled: bool,
+}
+
+impl LineColors<'_> {
+    /// SameBoy's DO_PIXEL for `count` pixels from x: the tile's pixels are the
+    /// high bits of data0 and data1.
+    #[inline(always)]
+    fn draw(
+        &self,
+        line: &mut [u32; WIDTH as usize],
+        x: usize,
+        count: usize,
+        data0: u8,
+        data1: u8,
+        attributes: u8,
+    ) {
+        let colors = &self.background[(attributes & 7) as usize * 4..][..4];
+        let pixels = SPREAD[data0 as usize] | (SPREAD[data1 as usize] << 1);
+        let dots = &mut line[x..x + count];
+        let Some(objects) = self.objects else {
+            for (i, dot) in dots.iter_mut().enumerate() {
+                *dot = colors[((pixels >> (2 * i)) & 3) as usize];
+            }
+            return;
+        };
+        for (i, (dot, object)) in dots.iter_mut().zip(&objects[x + 8..]).enumerate() {
+            let pixel = (pixels >> (2 * i)) & 3;
+            *dot = if object.pixel != 0
+                && (pixel == 0
+                    || !(object.bg_priority || (attributes & 0x80) != 0)
+                    || !self.bg_enabled)
+            {
+                self.object[(object.palette * 4 + object.pixel) as usize]
+            } else {
+                colors[pixel as usize]
+            };
+        }
+    }
+}
+
 /// `MODE2_LENGTH`: OAM search, in cycles.
 pub(crate) const MODE2_LENGTH: u32 = 80;
 /// `LINE_LENGTH`: one line, in cycles.
@@ -1380,38 +1450,11 @@ impl Gb {
                     self.background_palettes_rgb[(mapped + palette * 4) as usize];
             }
         }
-        let bg_enabled = (lcdc & LCDC_BG_EN) != 0;
-
-        // SameBoy's DO_PIXEL for `count` pixels from x: the tile's pixels are the
-        // high bits of data0 and data1.
-        let draw = |line: &mut [u32; WIDTH as usize],
-                    x: usize,
-                    count: usize,
-                    data0: u8,
-                    data1: u8,
-                    attributes: u8| {
-            let colors = &background_colors[(attributes & 7) as usize * 4..][..4];
-            let dots = &mut line[x..x + count];
-            if !any_object {
-                for (i, dot) in dots.iter_mut().enumerate() {
-                    let pixel = ((data0 << i) >> 7) | (((data1 << i) >> 7) << 1);
-                    *dot = colors[pixel as usize];
-                }
-                return;
-            }
-            let objects = &object_buffer[x + 8..x + 8 + count];
-            for (i, (dot, object)) in dots.iter_mut().zip(objects).enumerate() {
-                let pixel = ((data0 << i) >> 7) | (((data1 << i) >> 7) << 1);
-                *dot = if object.pixel != 0
-                    && (pixel == 0
-                        || !(object.bg_priority || (attributes & 0x80) != 0)
-                        || !bg_enabled)
-                {
-                    object_colors[(object.palette * 4 + object.pixel) as usize]
-                } else {
-                    colors[pixel as usize]
-                };
-            }
+        let colors = LineColors {
+            background: background_colors,
+            object: object_colors,
+            objects: if any_object { Some(&object_buffer) } else { None },
+            bg_enabled: (lcdc & LCDC_BG_EN) != 0,
         };
 
         let mut pixels: usize = 0;
@@ -1445,7 +1488,7 @@ impl Gb {
             } else {
                 count
             };
-            draw(line, *pixels, drawn, data0, data1, attributes);
+            colors.draw(line, *pixels, drawn, data0, data1, attributes);
             *pixels += drawn;
             drawn < count
         };
