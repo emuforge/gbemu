@@ -1,0 +1,22 @@
+[package]
+name = "gbemu-libretro"
+description = "gbemu as a libretro core: forge's libretro adapter over gbemu's core."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# A library that libretro front ends load: `gbemu --install-libretro DIR` puts it there.
+[lib]
+name = "gbemu_libretro"
+crate-type = ["cdylib"]
+
+[dependencies]
+gbemu = { path = "../gbemu", default-features = false }
+forge-libretro = { git = "https://github.com/emuforge/forge", rev = "42a17923443732be0a3274acc9b04e621eda21a6" }

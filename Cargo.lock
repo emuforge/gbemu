@@ -639,6 +639,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-libretro"
+version = "0.1.0"
+source = "git+https://github.com/emuforge/forge?rev=42a17923443732be0a3274acc9b04e621eda21a6#42a17923443732be0a3274acc9b04e621eda21a6"
+dependencies = [
+ "forge-app",
+ "forge-disc",
+ "gilrs",
+ "libloading",
+ "log",
+ "png",
+]
+
+[[package]]
 name = "forge-menu"
 version = "0.1.0"
 source = "git+https://github.com/emuforge/forge?rev=42a17923443732be0a3274acc9b04e621eda21a6#42a17923443732be0a3274acc9b04e621eda21a6"
@@ -788,6 +801,14 @@ dependencies = [
  "forge-sweep",
  "gbemu",
  "gbemu-core",
+]
+
+[[package]]
+name = "gbemu-libretro"
+version = "0.1.0"
+dependencies = [
+ "forge-libretro",
+ "gbemu",
 ]
 
 [[package]]
