@@ -178,8 +178,10 @@ packages are made by forge's `release/`, from `packaging/linux/`; the Android ap
 
 gbemu is compared with SameBoy 1.0.5, built as a library, as the harness's
 [compare-with-base](https://github.com/emuforge/harness/blob/main/guides/playbooks/compare-with-base.md)
-says. Both start from gbemu's own boot programs, with seed 0 and colour correction off, and get
-`gbemu-dev`'s `--random` buttons. Their pictures are compared at chosen frames.
+says. Both start from gbemu's own boot programs, with the same RAM at power on (SameBoy's random
+numbers seeded with 0 before its first reset, as `GameBoy::new` does with seed 0) and colour
+correction off, and get `gbemu-dev`'s `--random` buttons. Their pictures are compared at chosen
+frames, and hashes of their memories after every frame.
 
 ## Savestates
 

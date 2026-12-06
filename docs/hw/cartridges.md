@@ -48,6 +48,7 @@ mapper, and logs that.
 | $FE | HuC3 | a clock with an alarm, and infrared |
 | $FF | HuC1 | infrared |
 | $BC, with $C1 and $65 at $0149 and $014A | TPP1 | a 16-bit ROM bank, RAM, a clock and rumble of three strengths, which the header's bytes at $0152 and $0153 describe |
+| $20 | MBC6 | not supported: it runs without a mapper |
 | $FD | Bandai TAMA5 | not supported: it runs without a mapper |
 
 A mapper's registers are written in the ROM's addresses ($0000-$7FFF). Writing $0A to the first of

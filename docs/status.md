@@ -41,11 +41,16 @@ core, one line over the app's core with forge's adapter, and each release publis
 
 ## Compared with the base
 
-gbemu and SameBoy 1.0.5, both started from gbemu's own boot programs, with seed 0, colour correction
-off and the same random buttons for 5,000 frames, drew the same pictures at frames 300, 900, 1,800,
-3,000 and 5,000 in 16 games, 8 for the Game Boy and 8 for the Color: 80 of 80
-([how](development.md#comparing-with-the-base)). **Not compared yet:** the sound, memory byte by byte,
-cartridges with a clock, and the whole library.
+gbemu and SameBoy 1.0.5, both started from gbemu's own boot programs, with the same RAM at power
+on, colour correction off and the same random buttons for 5,000 frames:
+
+- drew the same pictures at frames 300, 900, 1,800, 3,000 and 5,000 in 16 games, 8 for the Game Boy
+  and 8 for the Color: 80 of 80;
+- had the same work RAM, high RAM, video memory, object memory, PC and SP after every frame in 21
+  games: those 16, and five that show nothing in the lab, which show nothing on SameBoy either from
+  the same RAM at power on ([how](development.md#comparing-with-the-base)).
+
+**Not compared yet:** the sound, cartridges with a clock, and the whole library.
 
 ## Commandments not kept yet
 
@@ -58,7 +63,7 @@ and what is missing here. Take a row out when a test shows that it is kept.
 | 4 | button mapping is forge-app's, and has not been tried with a gamepad by a person |
 | 7 | determinism is by design (no clock, no host's random numbers, `libm` for floating point), and the lab's `steady` runs whole games twice from power on and from a savestate, and compares them. It has not been run over the whole library |
 | 8 | no speed standard yet, and the app is not measured in use |
-| 9 | the comparison with SameBoy covers pictures in 16 games, and not yet sound, memory or the whole library ([above](#compared-with-the-base)). The app was tested on a hidden screen with real keys for the menu, the savestate keys, a state loaded after a restart, damaged states and another game's, and the Rumble setting; not yet for every row of the basics, remapped buttons or gamepads |
+| 9 | the comparison with SameBoy covers pictures in 16 games and memory in 21, and not yet sound or the whole library ([above](#compared-with-the-base)). The app was tested on a hidden screen with real keys for the menu, the savestate keys, a state loaded after a restart, damaged states and another game's, and the Rumble setting; not yet for every row of the basics, remapped buttons or gamepads |
 
 ## Known gaps
 
@@ -75,4 +80,4 @@ and what is missing here. Take a row out when a test shows that it is kept.
   boot programs were not watched, and those models get ours as they are.
 - **The PPU's odd mode**, after a switch to normal speed with the screen on, is not emulated, as in
   SameBoy.
-- The Bandai TAMA5 cartridge is not supported.
+- The Bandai TAMA5 and MBC6 cartridges are not supported.

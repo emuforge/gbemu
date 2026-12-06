@@ -46,6 +46,7 @@ It has not been tested with gbemu as a player sees it yet ([Status](status.md#co
 | MBC7's tilt sensor | planned: the core has it, and a front end cannot tilt it yet, so it reads level |
 | The Pocket Camera | started: its chip is there, and a front end cannot give it a picture yet, so its sensor sees noise |
 | Bandai TAMA5 | to be surveyed |
+| MBC6 (flash memory) | to be surveyed |
 | Link cable: another console, and the Game Boy Printer | planned |
 | Infrared between two consoles | planned |
 | The Super Game Boy (a cartridge for the SNES, with borders and colours) | to be surveyed: SameBoy's was not ported |
