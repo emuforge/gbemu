@@ -64,7 +64,8 @@ computer, the port before the shortcuts against now (`builds.py times`):
 | Pokémon Crystal | 645 µs | 339 µs |
 | Wario Land 3 | 1,297 µs | 835 µs |
 
-Over the ten games, a frame takes 0.40 of the time it took.
+Over the ten games, a frame takes 0.40 of the time it took: the geometric mean of the ten ratios,
+which go from 0.29 to 0.64. The ten frames' times together take 0.42 of theirs.
 
 ## What was tried and is not here
 
