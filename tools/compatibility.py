@@ -3,12 +3,12 @@
 ROM is seen to leave at its hand-off: the colours that it gives each game made for the monochrome
 models, and when it hands over (docs/hw/boot.md).
 
-    tools/compatibility.py cases FOLDER [--hold] > CASES.json
+    tools/compatibility.py cases FOLDER [--hold --game ZIP [--game ZIP]] > CASES.json
     tools/compatibility.py make OUT... --holds HOLDS
 
 `cases` lists the retail games in a folder of No-Intro zips, for forge's `tools/firmware.py run`;
 with --hold, each --game 256 times, with each set of buttons held during the boot. Two games whose
-own colours differ tell a choice from the game's own colours. Then, with a
+own colours differ tell a choice from a game's own colours. Then, with a
 dump of your own Color's boot ROM (docs/development.md, "Watching the original"):
 
     python3 FORGE/tools/firmware.py run target/release/gbemu-dev CASES.json OUT \\

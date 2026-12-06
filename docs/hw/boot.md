@@ -54,6 +54,20 @@ itself,** in every game watched, on both consoles:
   `$FFFA-$FFFD` on the Game Boy), and **4 KiB of work memory** at `$D000-$DFFF` on the Color. What
   it leaves there is its own; ours leaves those bytes as they were at power on.
 
+**What those differences do to games:** `gbemu-dev compare GAME --firmware DUMP --follow 600` puts
+our high, work or video memory into the original's state at the hand-off, and runs it beside the
+original's own for 600 frames without buttons. Over 2,351 games on the Color (all 1,731 of the Game
+Boy set, and 620 of the Color set):
+
+- **Work memory:** no game went on otherwise.
+- **Video memory** (the logo): 8 games show a different picture, among them The Chessmaster, Paperboy,
+  Hudson Hawk and Boxxle. That stays: the logo is not ours.
+- **High memory, `$FF80-$FFEF`:** 24 games show a different picture within the 600 frames, among
+  them Alien vs Predator (from frame 7), Balloon Kid (62), QIX, Palamedes and Battle Pingpong, and 131
+  more go on otherwise in memory only. They read what the original leaves there before they write
+  it. What that is has not been watched (only which bytes were written): it is the next thing to look
+  at, as values that games read, under the rules for those. The stack at `$FFF0-$FFFE` changes no game.
+
 The pictures agree too. Of 40 monochrome games chosen at random (30 of them Nintendo's), on the
 Color, 39 showed the same picture with ours as with the original 120, 600 and 1,200 frames after
 the hand-off (`gbemu-dev shot GAME --from-handoff --at 120,600,1200`, with and without

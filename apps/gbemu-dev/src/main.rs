@@ -8,11 +8,12 @@ mod firmware;
 mod handoff;
 
 use std::io::Write;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use gbemu_core::{GameBoy, Model, SCREEN_HEIGHT, SCREEN_WIDTH, boot};
+use gbemu_core::{GameBoy, Memory, Model, SCREEN_HEIGHT, SCREEN_WIDTH, boot};
 
 const USAGE: &str = "\
 usage: gbemu-dev COMMAND GAME [options]
@@ -41,6 +42,10 @@ usage: gbemu-dev COMMAND GAME [options]
   --colours C  on the Color, a game for the monochrome models in one of the colour sets that a
                player can choose, by its name (Grey, Inverted...), in place of its own
   --from-handoff  count the frames from the hand-off, not from power on
+  --follow N   for compare: the original's state at the hand-off with our high memory (all of it,
+               $FF80-$FFEF, $FFF0-$FFFE), work or video memory, or all of them, against the
+               original's own for N frames: the first frame after which the game went on otherwise
+               in memory, and in its picture
   --writes PATH   for handoff: the boot program's writes to the I/O registers, to PATH: the time
                in 8 MHz units since power on, the register and the value, one a line
   --firmware PATH  only in a build with the firmware feature: a dump of your own console's boot
@@ -56,6 +61,7 @@ struct Options {
     presses: Vec<(u32, u8)>,
     hold: u8,
     colours: Option<&'static gbemu_core::Colours>,
+    follow: u32,
     from_handoff: bool,
     writes: Option<PathBuf>,
     firmware: Option<PathBuf>,
@@ -89,6 +95,7 @@ fn options(args: &[String]) -> Result<Options, String> {
         presses: Vec::new(),
         hold: 0,
         colours: None,
+        follow: 0,
         from_handoff: false,
         writes: None,
         firmware: None,
@@ -135,6 +142,9 @@ fn options(args: &[String]) -> Result<Options, String> {
                 options.colours = Some(found.ok_or(format!("no colours {name}"))?);
             }
             "--from-handoff" => options.from_handoff = true,
+            "--follow" => {
+                options.follow = value()?.parse().map_err(|e| format!("--follow: {e}"))?
+            }
             "--writes" => options.writes = Some(value()?.into()),
             "--firmware" => options.firmware = Some(value()?.into()),
             other => return Err(format!("unknown option {other}")),
@@ -225,8 +235,8 @@ fn handoff(command: &str, game: &Path, rom: &[u8], options: &Options) -> Result<
         None => None,
     };
     let model = handoff::model(options.model.or(original.as_ref().map(|(_, model)| *model)));
-    let ours =
-        handoff::run(&mut console(model, boot::for_model(model), rom)?, options.hold, BOOT_LIMIT)?;
+    let mut our_console = console(model, boot::for_model(model), rom)?;
+    let ours = handoff::run(&mut our_console, options.hold, BOOT_LIMIT)?;
     let name = game.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let print = |boot: &str, run: &handoff::Handoff| {
         let line = serde_json::json!({
@@ -239,7 +249,8 @@ fn handoff(command: &str, game: &Path, rom: &[u8], options: &Options) -> Result<
         print("ours", &ours);
         return write_io(options, &ours);
     };
-    let theirs = handoff::run(&mut console(model, &image, rom)?, options.hold, BOOT_LIMIT)?;
+    let mut their_console = console(model, &image, rom)?;
+    let theirs = handoff::run(&mut their_console, options.hold, BOOT_LIMIT)?;
     if command == "handoff" {
         print("original", &theirs);
         return write_io(options, &theirs);
@@ -256,12 +267,92 @@ fn handoff(command: &str, game: &Path, rom: &[u8], options: &Options) -> Result<
         println!("differs {field}: original {value} ours {ours}");
         differ.push(field.clone());
     }
+    // What the memories that differ do to the game: frames until it goes on otherwise.
+    let mut followed = serde_json::Map::new();
+    if options.follow > 0 {
+        // High memory in two parts: $FF80-$FFEF, and the stack's $FFF0-$FFFE.
+        let parts: [Part; 6] = [
+            ("high", &[(Memory::High, 0..0x7F)]),
+            ("high_ff80", &[(Memory::High, 0..0x70)]),
+            ("high_fff0", &[(Memory::High, 0x70..0x7F)]),
+            ("work", &[(Memory::Work, 0..usize::MAX)]),
+            ("video", &[(Memory::Video, 0..usize::MAX)]),
+            (
+                "all",
+                &[
+                    (Memory::High, 0..0x7F),
+                    (Memory::Work, 0..usize::MAX),
+                    (Memory::Video, 0..usize::MAX),
+                    (Memory::Object, 0..usize::MAX),
+                ],
+            ),
+        ];
+        for (name, memories) in parts {
+            let mut with_ours = their_console.clone();
+            for (memory, offsets) in memories {
+                with_ours.copy_bytes(*memory, &our_console, offsets.clone());
+            }
+            let (memory, picture) = follow(&their_console, &with_ours, options.follow);
+            let said =
+                |f: Option<u32>| f.map_or_else(|| "same".to_string(), |f| format!("from {f}"));
+            let frames = options.follow;
+            println!(
+                "follow {name}: memory {}, picture {} of {frames}",
+                said(memory),
+                said(picture)
+            );
+            followed
+                .insert(name.into(), serde_json::json!({ "memory": memory, "picture": picture }));
+        }
+    }
     let summary = serde_json::json!({ "compare": {
         "game": name, "held": options.hold, "fields": a.len() - handoff::NOT_COMPARED.len(),
-        "differ": differ,
+        "differ": differ, "follow": followed,
     }});
     println!("{summary}");
     Ok(())
+}
+
+/// What `--follow` puts into the original's state: a name, and offsets of memories.
+type Part = (&'static str, &'static [(Memory, Range<usize>)]);
+
+/// Runs two consoles for `frames` frames without buttons, and gives the first frame (from 1) after
+/// which the game has gone on otherwise in memory (a byte differs that was the same at the start),
+/// and the first after which its picture differs. Bytes that differed at the start and still do
+/// are what the game has not read or written.
+fn follow(a: &GameBoy, b: &GameBoy, frames: u32) -> (Option<u32>, Option<u32>) {
+    const MEMORIES: [Memory; 4] = [Memory::Video, Memory::Object, Memory::Work, Memory::High];
+    let (mut a, mut b) = (a.clone(), b.clone());
+    // For each memory, a mask of the bytes that differed at the start.
+    let differed: Vec<Vec<u8>> = MEMORIES
+        .iter()
+        .map(|&m| a.memory(m).iter().zip(b.memory(m)).map(|(x, y)| x ^ y).collect())
+        .collect();
+    // Whether a byte differs now that was the same at the start, 8 bytes at a time.
+    let went_on = |a: &GameBoy, b: &GameBoy| {
+        MEMORIES.iter().zip(&differed).any(|(&m, before)| {
+            let (x, y) = (a.memory(m), b.memory(m));
+            x != y
+                && x.chunks(8).zip(y.chunks(8)).zip(before.chunks(8)).any(|((x, y), was)| {
+                    x != y && x.iter().zip(y).zip(was).any(|((p, q), &w)| p != q && w == 0)
+                })
+        })
+    };
+    let (mut memory, mut picture) = (None, None);
+    for frame in 1..=frames {
+        a.run_frame(0);
+        b.run_frame(0);
+        if picture.is_none() && a.frame() != b.frame() {
+            picture = Some(frame);
+        }
+        if memory.is_none() && went_on(&a, &b) {
+            memory = Some(frame);
+        }
+        if memory.is_some() && picture.is_some() {
+            break;
+        }
+    }
+    (memory, picture)
 }
 
 fn write_io(options: &Options, run: &handoff::Handoff) -> Result<(), String> {

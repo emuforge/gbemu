@@ -36,6 +36,13 @@ gbemu-dev shot GAME --firmware DUMP --from-handoff --frames 600   # pictures aft
 gbemu-dev shot GAME --colours Grey --from-handoff --frames 600    # ours, with a player's choice
 ```
 
+**What matters to the game:** `compare --follow N` puts our high memory (all of it, then
+`$FF80-$FFEF` and `$FFF0-$FFFE` by themselves), work or video memory, or all of them, into the
+original's state at the hand-off, and runs each beside the original's own for N frames without
+buttons. It says the first frame after which the game has gone on otherwise: in memory (a byte
+differs that was the same at the start), and in its picture. Bytes that differ from the start and
+still do are those that the game has not read or written.
+
 `--firmware` names the dump by its SHA-1, when it is one of the known good dumps
 (`apps/gbemu-dev/src/firmware.rs`), and runs a dump of 2,304 bytes on the Color and one of 256 on the
 Game Boy. `handoff` without `--firmware` shows ours, in every build.

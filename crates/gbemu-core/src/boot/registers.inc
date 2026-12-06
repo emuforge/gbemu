@@ -37,9 +37,10 @@ DEF HEADER_CHECKSUM     EQU $014D
 ; PC = $0100, from Mooneye's boot_hwio tests on the consoles): NR52 reads $F1, so channel 1
 ; is on; NR11 reads $BF (duty 2), NR12 $F3, NR14 $BF, NR50 $77, NR51 $F3. Channel 1 is
 ; started at period $7FF, which is 131 kHz and not heard: we have no start-up sound. Its volume
-; is 0 by the hand-off on the Color (PCM12 reads $00, Mooneye's boot_hwio-C): NR12's envelope
-; takes it from 15 to 0 in steps of 3/64 s, and wait_frames lets that happen. (Writing NR12 while
-; the channel runs changes the volume differently on each model, so it is not done.)
+; is 0 at the hand-off (PCM12 reads $00 on the Color, Mooneye's boot_hwio-C; and in every game
+; watched on both consoles): NR12's envelope takes it from 15 to 0 in steps of 3/64 s, and both
+; programs wait for that. (Writing NR12 while the channel runs changes the volume differently on
+; each model, so it is not done.)
 MACRO clear_vram_and_sound
     xor a
     ld hl, $8000
