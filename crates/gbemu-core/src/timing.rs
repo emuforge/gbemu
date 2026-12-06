@@ -541,7 +541,9 @@ impl Gb {
         self.joypad_run(cycles as u32);
         self.apu_run(false);
         self.display_run(cycles as u32, false);
-        if !self.stopped {
+        // `dma_run` returns at once while no OAM DMA runs (`dma_current_dest` is 0xA1),
+        // so it is not called then.
+        if !self.stopped && self.dma_current_dest != 0xA1 {
             // TODO: Verify what happens in STOP mode
             self.dma_run();
         }
