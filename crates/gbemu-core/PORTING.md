@@ -311,3 +311,21 @@ The core reads no clock, random source, file or environment variable.
   programs whose license allows it in git.
 - `cargo build -p gbemu-core` and `cargo clippy -p gbemu-core --all-targets --
   -D warnings` pass when you are done, and `cargo fmt` has been run.
+
+## The mappers' union, read through another member
+
+The mappers' registers are one field per member of SameBoy's union, but SameBoy
+reads `gb->mbc3.rtc_mapped` for every cartridge with an RTC, not only the MBC3
+(`read_mbc_ram` for a TPP1, `write_mbc_ram` for a TPP1 and a HuC-3). In GCC's
+little-endian bit field layout that bit is bit 3 of the union's second byte, so
+`memory.rs` reads it through `mbc3_rtc_mapped()`: bit 3 of `huc3.ram_bank` on a
+HuC-3, bit 11 of `tpp1.rom_bank` on a TPP1, and `mbc3.rtc_mapped` otherwise. Any
+other read of one member while another mapper is in use is ported the same way:
+work out the bits from the layout, and say so in a comment.
+
+## Where SameBoy would dereference NULL
+
+Where SameBoy reads a buffer that is NULL in a state the port can reach (no ROM
+loaded, `rom_size == 0`, in `read_mbc_rom`), the port returns what the nearest
+SameBoy check returns in the same state (`read_rom` gives 0xFF without a ROM),
+and says so in a comment. A Rust index never panics on it.
