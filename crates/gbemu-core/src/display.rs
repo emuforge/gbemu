@@ -17,6 +17,8 @@ use crate::timing::{gb_batchpoint, gb_sleep, gb_state_machine};
 thread_local! {
     /// Set by tests to run the exact code in place of the display's shortcuts.
     static EXACT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    /// How many lines `render_line` drew with its shortcuts, for the tests.
+    static DRAWN: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
 }
 
 /// Whether the display may take its shortcuts: always, except in a test that
@@ -27,6 +29,20 @@ fn shortcuts() -> bool {
     return !EXACT.with(|exact| exact.get());
     #[cfg(not(test))]
     true
+}
+
+/// An object's pixel in a line that `render_line` draws at once. SameBoy's bit
+/// fields: pixel:2, priority:6, palette:3, bg_priority:1.
+#[derive(Clone, Copy, Default)]
+struct ObjectPixel {
+    /// Color, 0-3.
+    pixel: u8,
+    /// Object priority – 0 in DMG, OAM index in CGB.
+    priority: u8,
+    /// Palette, 0 - 7 (CGB); 0-1 in DMG (or just 0 for BG).
+    palette: u8,
+    /// BG priority bit.
+    bg_priority: bool,
 }
 
 /// `MODE2_LENGTH`: OAM search, in cycles.
@@ -1233,7 +1249,24 @@ impl Gb {
 
     /// `render_line`: draws a whole line at once, for a mode 3 whose timing is
     /// known in advance (see `mode3_batching_length`).
+    ///
+    /// SameBoy's code, with the pixels that one tile's row gives drawn as one run.
+    /// Nothing else runs during the call, so the registers, VRAM and OAM it reads
+    /// stay as they are: the colors of the line's palettes are looked up once,
+    /// with BGP and OBP0/1 applied as SameBoy applies them to each pixel, and a run
+    /// ends at the pixel where SameBoy's check of each pixel would start the
+    /// window (WX - 7). A line without object pixels skips the mixing, which
+    /// would choose the background for each pixel. The tiles fetched, the window
+    /// and the state left are SameBoy's. [`Gb::render_line_exact`] is SameBoy's
+    /// code as it is, and a test compares the two.
     fn render_line(&mut self) {
+        #[cfg(test)]
+        if !shortcuts() {
+            self.render_line_exact();
+            return;
+        }
+        #[cfg(test)]
+        DRAWN.with(|drawn| drawn.set(drawn.get() + 1));
         if self.disable_rendering {
             return;
         }
@@ -1242,18 +1275,245 @@ impl Gb {
             return; // Corrupt save state
         }
 
-        // SameBoy's bit fields: pixel:2, priority:6, palette:3, bg_priority:1.
-        #[derive(Clone, Copy, Default)]
-        struct ObjectPixel {
-            /// Color, 0-3.
-            pixel: u8,
-            /// Object priority – 0 in DMG, OAM index in CGB.
-            priority: u8,
-            /// Palette, 0 - 7 (CGB); 0-1 in DMG (or just 0 for BG).
-            palette: u8,
-            /// BG priority bit.
-            bg_priority: bool,
+        // allocate extra to avoid per pixel checks; all empty unless objects are drawn
+        let mut object_buffer = [ObjectPixel::default(); 160 + 16];
+        let mut any_object = false;
+
+        if self.n_visible_objs != 0
+            && !self.objects_disabled
+            && (self.io_registers[IO_LCDC as usize] & LCDC_OBJ_EN) != 0
+        {
+            while self.n_visible_objs != 0 {
+                let object_index = self.visible_objs[self.n_visible_objs as usize - 1] as usize;
+                let priority: u32 =
+                    if self.object_priority == OBJECT_PRIORITY_X { 0 } else { object_index as u32 };
+                let object = Object {
+                    y: self.oam[object_index * 4],
+                    x: self.oam[object_index * 4 + 1],
+                    tile: self.oam[object_index * 4 + 2],
+                    flags: self.oam[object_index * 4 + 3],
+                };
+                self.n_visible_objs -= 1;
+
+                let line_address =
+                    self.get_object_line_address(object.y, object.tile, object.flags);
+                let mut data0 = self.vram[line_address as usize];
+                let mut data1 = self.vram[line_address as usize + 1];
+                if self.n_visible_objs == 0 {
+                    self.data_for_sel_glitch = data1;
+                }
+                if object.flags & 0x20 != 0 {
+                    data0 = flip(data0);
+                    data1 = flip(data1);
+                }
+
+                if object.x >= 168 {
+                    continue;
+                }
+                for p in &mut object_buffer[object.x as usize..object.x as usize + 8] {
+                    let pixel = (data0 >> 7) | ((data1 >> 7) << 1);
+                    data0 <<= 1;
+                    data1 <<= 1;
+                    if pixel != 0 && (p.pixel == 0 || priority < p.priority as u32) {
+                        any_object = true;
+                        p.pixel = pixel & 3;
+                        p.priority = (priority & 0x3F) as u8;
+
+                        if self.cgb_mode {
+                            p.palette = object.flags & 0x7;
+                        } else {
+                            p.palette = (object.flags & 0x10) >> 4;
+                        }
+                        p.bg_priority = object.flags & 0x80 != 0;
+                    }
+                }
+            }
         }
+
+        let lcdc = self.io_registers[IO_LCDC as usize];
+        let start = WIDTH as usize * self.current_line as usize;
+        let mut line = [0u32; WIDTH as usize];
+
+        // object_palettes_rgb[pixel + palette * 4], the pixel through OBP0 or
+        // OBP1 outside CGB mode, at [palette * 4 + the object's pixel].
+        let mut object_colors = [0u32; 32];
+        if any_object {
+            for palette in 0..if self.cgb_mode { 8 } else { 2 } {
+                for pixel in 0..4 {
+                    let mapped = if self.cgb_mode {
+                        pixel
+                    } else {
+                        (self.io_registers[(IO_OBP0 + palette) as usize] >> (pixel << 1)) & 3
+                    };
+                    object_colors[(palette * 4 + pixel) as usize] =
+                        self.object_palettes_rgb[(mapped + palette * 4) as usize];
+                }
+            }
+        }
+
+        if self.background_disabled || (!self.cgb_mode && (lcdc & LCDC_BG_EN) == 0) {
+            let bg = self.background_palettes_rgb
+                [if self.cgb_mode { 0 } else { (self.io_registers[IO_BGP as usize] & 3) as usize }];
+            for (dot, object) in line.iter_mut().zip(&object_buffer[8..]) {
+                *dot = if object.pixel != 0 {
+                    object_colors[(object.palette * 4 + object.pixel) as usize]
+                } else {
+                    bg
+                };
+            }
+            self.screen[start..start + WIDTH as usize].copy_from_slice(&line);
+            return;
+        }
+
+        // background_palettes_rgb[pixel + (attributes & 7) * 4], the pixel through
+        // BGP outside CGB mode, at [(attributes & 7) * 4 + the tile's pixel]. Only a
+        // CGB reads attributes.
+        let mut background_colors = [0u32; 32];
+        for palette in 0..if self.is_cgb() { 8 } else { 1 } {
+            for pixel in 0..4 {
+                let mapped = if self.cgb_mode {
+                    pixel
+                } else {
+                    (self.io_registers[IO_BGP as usize] >> (pixel << 1)) & 3
+                };
+                background_colors[(palette * 4 + pixel) as usize] =
+                    self.background_palettes_rgb[(mapped + palette * 4) as usize];
+            }
+        }
+        let bg_enabled = (lcdc & LCDC_BG_EN) != 0;
+
+        // SameBoy's DO_PIXEL for `count` pixels from x: the tile's pixels are the
+        // high bits of data0 and data1.
+        let draw = |line: &mut [u32; WIDTH as usize],
+                    x: usize,
+                    count: usize,
+                    data0: u8,
+                    data1: u8,
+                    attributes: u8| {
+            let colors = &background_colors[(attributes & 7) as usize * 4..][..4];
+            let dots = &mut line[x..x + count];
+            if !any_object {
+                for (i, dot) in dots.iter_mut().enumerate() {
+                    let pixel = ((data0 << i) >> 7) | (((data1 << i) >> 7) << 1);
+                    *dot = colors[pixel as usize];
+                }
+                return;
+            }
+            let objects = &object_buffer[x + 8..x + 8 + count];
+            for (i, (dot, object)) in dots.iter_mut().zip(objects).enumerate() {
+                let pixel = ((data0 << i) >> 7) | (((data1 << i) >> 7) << 1);
+                *dot = if object.pixel != 0
+                    && (pixel == 0
+                        || !(object.bg_priority || (attributes & 0x80) != 0)
+                        || !bg_enabled)
+                {
+                    object_colors[(object.palette * 4 + object.pixel) as usize]
+                } else {
+                    colors[pixel as usize]
+                };
+            }
+        };
+
+        let mut pixels: usize = 0;
+        let mut tile_x = self.io_registers[IO_SCX as usize] / 8;
+        let fractional_scroll = self.io_registers[IO_SCX as usize] & 7;
+        let mut map: u16 = if lcdc & LCDC_BG_MAP != 0 { 0x1C00 } else { 0x1800 };
+        let mut y = self.current_line.wrapping_add(self.io_registers[IO_SCY as usize]);
+        let mut attributes = 0;
+        let mut data0 = 0;
+        let mut data1 = 0;
+        self.get_tile_data(tile_x, y, map, &mut attributes, &mut data0, &mut data1);
+
+        // SameBoy checks before each pixel whether WX == pixels + 7.
+        let wx = self.io_registers[IO_WX as usize] as usize;
+        let mut window_at = if self.wy_triggered && (lcdc & LCDC_WIN_ENABLE) != 0 && wx >= 7 {
+            wx - 7
+        } else {
+            usize::MAX
+        };
+        // Draws up to `count` pixels of the tile's row, and stops before the one
+        // where the window starts: then it returns true (`goto activate_window`).
+        let run = |line: &mut [u32; WIDTH as usize],
+                   pixels: &mut usize,
+                   count: usize,
+                   window_at: usize,
+                   data0: u8,
+                   data1: u8,
+                   attributes: u8| {
+            let drawn = if (*pixels..*pixels + count).contains(&window_at) {
+                window_at - *pixels
+            } else {
+                count
+            };
+            draw(line, *pixels, drawn, data0, data1, attributes);
+            *pixels += drawn;
+            drawn < count
+        };
+
+        // First 1-8 pixels
+        let mut activate_window = run(
+            &mut line,
+            &mut pixels,
+            8 - fractional_scroll as usize,
+            window_at,
+            data0 << fractional_scroll,
+            data1 << fractional_scroll,
+            attributes,
+        );
+        loop {
+            if activate_window {
+                // activate_window:
+                activate_window = false;
+                window_at = usize::MAX;
+                map = if lcdc & LCDC_WIN_MAP != 0 { 0x1C00 } else { 0x1800 };
+                tile_x = 0xFF; // -1
+                self.window_y = self.window_y.wrapping_add(1);
+                y = self.window_y;
+            }
+            tile_x = tile_x.wrapping_add(1);
+
+            while pixels < 160 - 8 {
+                self.get_tile_data(tile_x, y, map, &mut attributes, &mut data0, &mut data1);
+                if run(&mut line, &mut pixels, 8, window_at, data0, data1, attributes) {
+                    activate_window = true;
+                    break;
+                }
+                tile_x = tile_x.wrapping_add(1);
+            }
+            if activate_window {
+                continue;
+            }
+
+            self.fetcher_state = ((160 - pixels) & 7) as u8;
+            self.get_tile_data(tile_x, y, map, &mut attributes, &mut data0, &mut data1);
+            let rest = 160 - pixels;
+            if run(&mut line, &mut pixels, rest, window_at, data0, data1, attributes) {
+                activate_window = true;
+                continue;
+            }
+            break;
+        }
+        tile_x = tile_x.wrapping_add(1);
+
+        let mut data0 = 0;
+        let mut data1 = 0;
+        self.get_tile_data(tile_x, y, map, &mut attributes, &mut data0, &mut data1);
+        self.current_tile_data = [data0, data1];
+        self.screen[start..start + WIDTH as usize].copy_from_slice(&line);
+    }
+
+    /// SameBoy's `render_line` as it is, which [`Gb::render_line`] draws faster;
+    /// for the test that compares the two.
+    #[cfg(test)]
+    fn render_line_exact(&mut self) {
+        if self.disable_rendering {
+            return;
+        }
+        // gb->screen is never NULL here.
+        if self.current_line > 144 {
+            return; // Corrupt save state
+        }
+
         // allocate extra to avoid per pixel checks; all empty unless objects are drawn
         let mut object_buffer = [ObjectPixel::default(); 160 + 16];
 
@@ -3250,6 +3510,15 @@ mod tests {
         gb.io_registers[IO_STAT as usize] =
             (gb.io_registers[IO_STAT as usize] & 7) | (rng.next() as u8 & 0x78);
         gb.interrupt_enable = rng.next() as u8;
+        for color in gb.background_palettes_rgb.iter_mut().chain(&mut gb.object_palettes_rgb) {
+            *color = rng.next();
+        }
+        if gb.is_cgb() {
+            gb.cgb_mode = rng.next().is_multiple_of(2);
+        }
+        gb.object_priority = (rng.next() % 2) as u8;
+        gb.objects_disabled = rng.next().is_multiple_of(8);
+        gb.background_disabled = rng.next().is_multiple_of(8);
     }
 
     /// Runs the display of a console whose LCD is on, with a random picture that
@@ -3258,12 +3527,14 @@ mod tests {
     /// batch point, it runs the display from there twice, with its shortcuts and
     /// with the exact code, in the same 8 calls, and compares the saved state and
     /// the picture after each. Returns how many checks started in the OAM search
-    /// (states 5 and 8) and how many with objects on the line.
-    fn shortcuts_match_the_exact_code(model: Model, steps: u32, seed: u64) -> (u32, u32) {
+    /// (states 5 and 8), how many with objects on the line, and how many lines
+    /// were drawn at once.
+    fn shortcuts_match_the_exact_code(model: Model, steps: u32, seed: u64) -> (u32, u32, u32) {
         let mut gb = Gb::init(model);
         gb.reset();
         let mut rng = Lcg(seed);
         let (mut in_search, mut with_objects) = (0, 0);
+        DRAWN.with(|drawn| drawn.set(0));
         for step in 0..steps {
             if step % 600 == 0 {
                 scramble(&mut gb, &mut rng);
@@ -3276,7 +3547,7 @@ mod tests {
                 let mut exact = gb.clone();
                 for call in 0..8 {
                     let cycles = rng.next() % 33;
-                    let force = rng.next().is_multiple_of(8);
+                    let force = rng.next().is_multiple_of(16);
                     fast.display_run_full(cycles, force);
                     EXACT.with(|e| e.set(true));
                     exact.display_run_full(cycles, force);
@@ -3291,21 +3562,25 @@ mod tests {
                     );
                 }
             }
-            gb.display_run(rng.next() % 33, rng.next().is_multiple_of(8));
+            gb.display_run(rng.next() % 33, rng.next().is_multiple_of(64));
         }
-        (in_search, with_objects)
+        (in_search, with_objects, DRAWN.with(|drawn| drawn.get()))
     }
 
     #[test]
     fn the_display_s_shortcuts_leave_what_the_exact_code_leaves_on_a_dmg() {
-        let (in_search, with_objects) = shortcuts_match_the_exact_code(Model::DmgB, 20_000, 1);
+        let (in_search, with_objects, drawn) =
+            shortcuts_match_the_exact_code(Model::DmgB, 20_000, 1);
+        assert!(drawn > 1000, "only {drawn} lines drawn at once");
         assert!(in_search > 1000, "only {in_search} checks in the OAM search");
         assert!(with_objects > 1000, "only {with_objects} checks with objects");
     }
 
     #[test]
     fn the_display_s_shortcuts_leave_what_the_exact_code_leaves_on_a_cgb() {
-        let (in_search, with_objects) = shortcuts_match_the_exact_code(Model::CgbE, 20_000, 2);
+        let (in_search, with_objects, drawn) =
+            shortcuts_match_the_exact_code(Model::CgbE, 20_000, 2);
+        assert!(drawn > 1000, "only {drawn} lines drawn at once");
         assert!(in_search > 1000, "only {in_search} checks in the OAM search");
         assert!(with_objects > 1000, "only {with_objects} checks with objects");
     }
