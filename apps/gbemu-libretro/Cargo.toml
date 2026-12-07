@@ -19,4 +19,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 gbemu = { path = "../gbemu", default-features = false }
-forge-libretro = { git = "https://github.com/emuforge/forge", rev = "6ac5cb73d6dbe6d1d1b2c5638c56b879e3a53301" }
+forge-libretro = { git = "https://github.com/emuforge/forge", rev = "d57f2b2e766af181f2127b7b6fd863a8c6886986" }
