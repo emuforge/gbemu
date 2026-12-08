@@ -1,0 +1,21 @@
+[package]
+name = "gbemu-wasm"
+description = "gbemu as a WebAssembly core: forge's Wasm adapter over gbemu's core."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "gbemu_wasm"
+crate-type = ["cdylib"]
+
+[dependencies]
+gbemu = { path = "../gbemu", default-features = false }
+forge-wasm = { git = "https://github.com/emuforge/forge", rev = "5415b3ce01de003e7c2dc35ca9101dad01450a19" }
