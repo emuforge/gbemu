@@ -15,6 +15,6 @@ workspace = true
 
 [dependencies]
 # Savestates: sections with versions. The same commit as the apps' forge.
-forge-state = { git = "https://github.com/emuforge/forge", rev = "5415b3ce01de003e7c2dc35ca9101dad01450a19" }
+forge-state = { git = "https://github.com/emuforge/forge", rev = "9acc346ac0fef225291496e480fd5d2757222bb9" }
 # Pure Rust floating point, so that sound and colour are the same to the bit on every machine.
 libm = "0.2.16"

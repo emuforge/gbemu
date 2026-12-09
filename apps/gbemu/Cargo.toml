@@ -19,5 +19,5 @@ default = ["activity"]
 activity = []
 
 [dependencies]
-forge-app = { git = "https://github.com/emuforge/forge", rev = "5415b3ce01de003e7c2dc35ca9101dad01450a19" }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "9acc346ac0fef225291496e480fd5d2757222bb9" }
 gbemu-core = { path = "../../crates/gbemu-core" }
