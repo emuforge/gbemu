@@ -33,7 +33,7 @@ use crate::display::{FIFO_LENGTH, Fifo, FifoItem, LINES, VblankType, WIDTH};
 use crate::gb::{Gb, IO_LCDC, LCDC_ENABLE, RtcTime, SAVED_SECTIONS, Section};
 use crate::mbc::{Huc1, Huc3, Mbc1, Mbc2, Mbc3, Mbc5, Mbc7, Mmm01, Tpp1};
 use crate::model::Model;
-use crate::timing::WaitPass;
+use crate::timing::{ActiveBatch, WaitPass};
 
 /// Every section of a state, in order: its tag and the version that this build
 /// writes (and the newest that it reads). SameBoy's sections come first, under
@@ -170,6 +170,9 @@ pub(crate) const UNSAVED: &[(&str, Kept)] = &[
     // Only for passing loops that wait at once, which leaves every field as
     // running each pass does: a loaded console starts it again (timing.rs).
     ("wait_pass", Kept::Rebuilt),
+    // Only for batching consecutive 4-cycle M-cycles in quiet stretches; always
+    // flushed at frame boundaries (timing.rs).
+    ("active_batch", Kept::Rebuilt),
     // What the RAM holds after the next reset comes from it.
     ("random_seed", Kept::In(*b"MORE")),
     ("random_enabled", Kept::Setting),
@@ -499,6 +502,7 @@ impl Gb {
             self.palette_changed(true, i * 2);
         }
         self.wait_pass = WaitPass::NEW;
+        self.active_batch = ActiveBatch::NEW;
         // The colours of a game for the monochrome models are the player's choice
         // now, which is a setting, and not the one that the state was saved with.
         self.show_compatibility_palettes();

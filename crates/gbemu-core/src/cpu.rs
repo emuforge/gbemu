@@ -22,10 +22,6 @@ const SUBTRACT_FLAG: u16 = crate::gb::SUBTRACT_FLAG as u16;
 /// `GB_ZERO_FLAG` in AF.
 const ZERO_FLAG: u16 = crate::gb::ZERO_FLAG as u16;
 
-/// `opcode_t`: one entry of the opcode table. The table itself (`opcodes[256]`)
-/// is `static OPCODES: [Opcode; 256]` of `Gb::nop`, `Gb::ld_rr_d16` and so on.
-pub(crate) type Opcode = fn(&mut Gb, u8);
-
 /// `conflict_t`: what happens when the CPU writes a register in the same cycle
 /// as another part of the console uses it. The maps from register to conflict
 /// (`cgb_conflict_map` and the others) are static tables of `cycle_write`; the
@@ -258,6 +254,7 @@ impl Gb {
 // `tests`); outside tests each is exactly the call it names.
 impl Gb {
     /// `GB_read_memory`.
+    #[inline(always)]
     fn bus_read_memory(&mut self, addr: u16) -> u8 {
         #[cfg(test)]
         {
@@ -269,6 +266,7 @@ impl Gb {
     }
 
     /// `GB_write_memory`.
+    #[inline(always)]
     fn bus_write_memory(&mut self, addr: u16, value: u8) {
         #[cfg(test)]
         {
@@ -280,14 +278,25 @@ impl Gb {
     }
 
     /// `GB_advance_cycles`.
+    #[inline(always)]
     fn bus_advance_cycles(&mut self, cycles: u8) {
         #[cfg(test)]
         {
-            if tests::flat_advance(cycles) {
+            if tests::flat_active() {
+                tests::flat_advance(cycles);
                 return;
             }
         }
         self.wait_pass.record(cycles);
+        let step_count = (cycles >> 2) as u32;
+        if (cycles & 3) == 0 && cycles != 0 && step_count <= self.active_batch.quiet_budget {
+            self.active_batch.quiet_budget -= step_count;
+            self.active_batch.deferred_steps += step_count;
+            self.active_batch.deferred_calls += 1;
+            self.active_batch.last_dma_cycles = cycles;
+            return;
+        }
+        self.invalidate_or_flush_quiet();
         self.advance_cycles(cycles)
     }
 
@@ -310,6 +319,7 @@ impl Gb {
                 return;
             }
         }
+        self.invalidate_or_flush_quiet();
         self.display_sync()
     }
 
@@ -321,6 +331,7 @@ impl Gb {
                 return;
             }
         }
+        self.invalidate_or_flush_quiet();
         self.dma_run()
     }
 
@@ -332,6 +343,7 @@ impl Gb {
                 return;
             }
         }
+        self.invalidate_or_flush_quiet();
         self.hdma_run()
     }
 
@@ -367,12 +379,14 @@ impl Gb {
                 return;
             }
         }
+        self.invalidate_or_flush_quiet();
         self.timing_sync()
     }
 }
 
 // sm83_cpu.c
 impl Gb {
+    #[inline(always)]
     fn cycle_read(&mut self, addr: u16) -> u8 {
         if self.pending_cycles != 0 {
             self.bus_advance_cycles(self.pending_cycles as u8);
@@ -400,19 +414,33 @@ impl Gb {
         old
     }
 
+    #[inline(always)]
     fn cycle_write(&mut self, addr: u16, value: u8) {
         debug_assert!(self.pending_cycles != 0);
         self.wait_pass.clean = false;
-        let mut conflict = Conflict::ReadOld;
-        if (addr & 0xFF80) == 0xFF00 {
-            let map: &[Conflict; 0x80] = if self.is_cgb() {
-                if self.cgb_double_speed { &CGB_DOUBLE_CONFLICT_MAP } else { &CGB_CONFLICT_MAP }
-            }
-            // Left out: GB_is_sgb is false (sgb_conflict_map).
-            else {
-                &DMG_CONFLICT_MAP
-            };
-            conflict = map[(addr & 0x7F) as usize];
+        if (addr & 0xFF80) != 0xFF00 {
+            self.bus_advance_cycles(self.pending_cycles as u8);
+            self.bus_write_memory(addr, value);
+            self.pending_cycles = 4;
+            self.address_bus = addr;
+            return;
+        }
+        self.cycle_write_io(addr, value);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cycle_write_io(&mut self, addr: u16, value: u8) {
+        let map: &[Conflict; 0x80] = if self.is_cgb() {
+            if self.cgb_double_speed { &CGB_DOUBLE_CONFLICT_MAP } else { &CGB_CONFLICT_MAP }
+        }
+        // Left out: GB_is_sgb is false (sgb_conflict_map).
+        else {
+            &DMG_CONFLICT_MAP
+        };
+        let conflict = map[(addr & 0x7F) as usize];
+        if conflict != Conflict::ReadOld {
+            self.invalidate_or_flush_quiet();
         }
         match conflict {
             Conflict::ReadOld => {
@@ -603,6 +631,7 @@ impl Gb {
         self.address_bus = addr;
     }
 
+    #[inline(always)]
     fn cycle_no_access(&mut self) {
         self.pending_cycles = self.pending_cycles.wrapping_add(4);
     }
@@ -620,11 +649,19 @@ impl Gb {
         self.pending_cycles = 4;
     }
 
+    #[inline(always)]
     fn flush_pending_cycles(&mut self) {
         if self.pending_cycles != 0 {
             self.bus_advance_cycles(self.pending_cycles as u8);
+            self.pending_cycles = 0;
+            if self.active_batch.enabled && self.active_batch.quiet_budget == 0 {
+                if self.active_batch.cooldown != 0 {
+                    self.active_batch.cooldown -= 1;
+                } else {
+                    self.refill_active_quiet_budget();
+                }
+            }
         }
-        self.pending_cycles = 0;
     }
 
     /* Todo: test if multi-byte opcodes trigger the OAM bug correctly */
@@ -635,8 +672,6 @@ impl Gb {
         self.interrupt_enable = 0;
         self.halted = true;
     }
-
-    fn nop(&mut self, opcode: u8) {}
 
     pub(crate) fn enter_stop_mode(&mut self) {
         /* The cycles that wait run before STOP, as a DMG's APU does not step its
@@ -673,6 +708,7 @@ impl Gb {
     /* TODO: Speed switch timing needs far more tests. Double to single is wrong to avoid odd mode. */
     fn stop(&mut self, opcode: u8) {
         self.wait_pass.clean = false;
+        self.invalidate_or_flush_quiet();
         self.flush_pending_cycles();
         self.bus_read_memory(self.pc()); // Timing is completely unverified, and only affects STOP triggering the OAM bug
         if (self.io_registers[IO_JOYP as usize] & 0x30) != 0x30 {
@@ -788,6 +824,7 @@ impl Gb {
         self.registers[register_id] = self.registers[register_id].wrapping_add(1);
     }
 
+    #[inline(always)]
     fn inc_hr(&mut self, opcode: u8) {
         let register_id = (((opcode >> 4) + 1) & 0x03) as usize;
         self.registers[register_id] = self.registers[register_id].wrapping_add(0x100);
@@ -802,6 +839,7 @@ impl Gb {
         }
     }
 
+    #[inline(always)]
     fn dec_hr(&mut self, opcode: u8) {
         let register_id = (((opcode >> 4) + 1) & 0x03) as usize;
         self.registers[register_id] = self.registers[register_id].wrapping_sub(0x100);
@@ -817,6 +855,7 @@ impl Gb {
         }
     }
 
+    #[inline(always)]
     fn ld_hr_d8(&mut self, opcode: u8) {
         let register_id = (((opcode >> 4) + 1) & 0x03) as usize;
         self.registers[register_id] &= 0xFF;
@@ -887,6 +926,7 @@ impl Gb {
         self.registers[register_id] = self.registers[register_id].wrapping_sub(1);
     }
 
+    #[inline(always)]
     fn inc_lr(&mut self, opcode: u8) {
         let register_id = ((opcode >> 4) + 1) as usize;
 
@@ -904,6 +944,7 @@ impl Gb {
         }
     }
 
+    #[inline(always)]
     fn dec_lr(&mut self, opcode: u8) {
         let register_id = ((opcode >> 4) + 1) as usize;
 
@@ -922,6 +963,7 @@ impl Gb {
         }
     }
 
+    #[inline(always)]
     fn ld_lr_d8(&mut self, opcode: u8) {
         let register_id = ((opcode >> 4) + 1) as usize;
         self.registers[register_id] &= 0xFF00;
@@ -951,6 +993,7 @@ impl Gb {
         }
     }
 
+    #[inline(always)]
     fn jr_r8(&mut self, opcode: u8) {
         let pc = self.pc_post_inc();
         let offset = self.cycle_read(pc) as i8;
@@ -968,6 +1011,7 @@ impl Gb {
         }
     }
 
+    #[inline(always)]
     fn jr_cc_r8(&mut self, opcode: u8) {
         let pc = self.pc_post_inc();
         let offset = self.cycle_read(pc) as i8;
@@ -1235,6 +1279,7 @@ impl Gb {
 
     fn halt(&mut self, opcode: u8) {
         self.wait_pass.clean = false;
+        self.invalidate_or_flush_quiet();
         self.cycle_read(self.pc());
         debug_assert_eq!(self.pending_cycles, 4);
         self.pending_cycles = 0;
@@ -1264,6 +1309,7 @@ impl Gb {
         self.registers[REGISTER_AF] &= 0xFFF0; // Make sure we don't set impossible flags on F! See Blargg's PUSH AF test.
     }
 
+    #[inline(always)]
     fn jp_cc_a16(&mut self, opcode: u8) {
         let pc = self.pc_post_inc();
         let mut addr = self.cycle_read(pc) as u16;
@@ -1275,6 +1321,7 @@ impl Gb {
         }
     }
 
+    #[inline(always)]
     fn jp_a16(&mut self, opcode: u8) {
         let mut addr = self.cycle_read(self.pc()) as u16;
         addr |= (self.cycle_read(self.pc().wrapping_add(1)) as u16) << 8;
@@ -1408,6 +1455,7 @@ impl Gb {
         }
     }
 
+    #[inline(always)]
     fn cp_a_d8(&mut self, opcode: u8) {
         let pc = self.pc_post_inc();
         let value = self.cycle_read(pc);
@@ -1476,12 +1524,14 @@ impl Gb {
         // Left out: GB_debugger_call_hook.
     }
 
+    #[inline(always)]
     fn ld_da8_a(&mut self, opcode: u8) {
         let pc = self.pc_post_inc();
         let temp = self.cycle_read(pc);
         self.cycle_write(0xFF00 + temp as u16, self.a());
     }
 
+    #[inline(always)]
     fn ld_a_da8(&mut self, opcode: u8) {
         self.registers[REGISTER_AF] &= 0xFF;
         let pc = self.pc_post_inc();
@@ -1522,6 +1572,7 @@ impl Gb {
         self.set_pc(self.hl());
     }
 
+    #[inline(always)]
     fn ld_da16_a(&mut self, opcode: u8) {
         let pc = self.pc_post_inc();
         let mut addr = self.cycle_read(pc) as u16;
@@ -1530,6 +1581,7 @@ impl Gb {
         self.cycle_write(addr, self.a());
     }
 
+    #[inline(always)]
     fn ld_a_da16(&mut self, opcode: u8) {
         self.registers[REGISTER_AF] &= 0xFF;
         let pc = self.pc_post_inc();
@@ -1719,49 +1771,230 @@ impl Gb {
     }
 }
 
-/// `opcodes[256]`.
-#[rustfmt::skip]
-static OPCODES: [Opcode; 256] = [
-/*  X0              X1              X2              X3              X4              X5              X6              X7                */
-/*  X8              X9              Xa              Xb              Xc              Xd              Xe              Xf                */
-    Gb::nop,        Gb::ld_rr_d16,  Gb::ld_drr_a,   Gb::inc_rr,     Gb::inc_hr,     Gb::dec_hr,     Gb::ld_hr_d8,   Gb::rlca,       /* 0X */
-    Gb::ld_da16_sp, Gb::add_hl_rr,  Gb::ld_a_drr,   Gb::dec_rr,     Gb::inc_lr,     Gb::dec_lr,     Gb::ld_lr_d8,   Gb::rrca,
-    Gb::stop,       Gb::ld_rr_d16,  Gb::ld_drr_a,   Gb::inc_rr,     Gb::inc_hr,     Gb::dec_hr,     Gb::ld_hr_d8,   Gb::rla,        /* 1X */
-    Gb::jr_r8,      Gb::add_hl_rr,  Gb::ld_a_drr,   Gb::dec_rr,     Gb::inc_lr,     Gb::dec_lr,     Gb::ld_lr_d8,   Gb::rra,
-    Gb::jr_cc_r8,   Gb::ld_rr_d16,  Gb::ld_dhli_a,  Gb::inc_rr,     Gb::inc_hr,     Gb::dec_hr,     Gb::ld_hr_d8,   Gb::daa,        /* 2X */
-    Gb::jr_cc_r8,   Gb::add_hl_rr,  Gb::ld_a_dhli,  Gb::dec_rr,     Gb::inc_lr,     Gb::dec_lr,     Gb::ld_lr_d8,   Gb::cpl,
-    Gb::jr_cc_r8,   Gb::ld_rr_d16,  Gb::ld_dhld_a,  Gb::inc_rr,     Gb::inc_dhl,    Gb::dec_dhl,    Gb::ld_dhl_d8,  Gb::scf,        /* 3X */
-    Gb::jr_cc_r8,   Gb::add_hl_rr,  Gb::ld_a_dhld,  Gb::dec_rr,     Gb::inc_hr,     Gb::dec_hr,     Gb::ld_hr_d8,   Gb::ccf,
-    Gb::ld_b_b,     Gb::ld_b_c,     Gb::ld_b_d,     Gb::ld_b_e,     Gb::ld_b_h,     Gb::ld_b_l,     Gb::ld_b_dhl,   Gb::ld_b_a,     /* 4X */
-    Gb::ld_c_b,     Gb::nop,        Gb::ld_c_d,     Gb::ld_c_e,     Gb::ld_c_h,     Gb::ld_c_l,     Gb::ld_c_dhl,   Gb::ld_c_a,
-    Gb::ld_d_b,     Gb::ld_d_c,     Gb::nop,        Gb::ld_d_e,     Gb::ld_d_h,     Gb::ld_d_l,     Gb::ld_d_dhl,   Gb::ld_d_a,     /* 5X */
-    Gb::ld_e_b,     Gb::ld_e_c,     Gb::ld_e_d,     Gb::nop,        Gb::ld_e_h,     Gb::ld_e_l,     Gb::ld_e_dhl,   Gb::ld_e_a,
-    Gb::ld_h_b,     Gb::ld_h_c,     Gb::ld_h_d,     Gb::ld_h_e,     Gb::nop,        Gb::ld_h_l,     Gb::ld_h_dhl,   Gb::ld_h_a,     /* 6X */
-    Gb::ld_l_b,     Gb::ld_l_c,     Gb::ld_l_d,     Gb::ld_l_e,     Gb::ld_l_h,     Gb::nop,        Gb::ld_l_dhl,   Gb::ld_l_a,
-    Gb::ld_dhl_b,   Gb::ld_dhl_c,   Gb::ld_dhl_d,   Gb::ld_dhl_e,   Gb::ld_dhl_h,   Gb::ld_dhl_l,   Gb::halt,       Gb::ld_dhl_a,   /* 7X */
-    Gb::ld_a_b,     Gb::ld_a_c,     Gb::ld_a_d,     Gb::ld_a_e,     Gb::ld_a_h,     Gb::ld_a_l,     Gb::ld_a_dhl,   Gb::nop,
-    Gb::add_a_r,    Gb::add_a_r,    Gb::add_a_r,    Gb::add_a_r,    Gb::add_a_r,    Gb::add_a_r,    Gb::add_a_r,    Gb::add_a_r,    /* 8X */
-    Gb::adc_a_r,    Gb::adc_a_r,    Gb::adc_a_r,    Gb::adc_a_r,    Gb::adc_a_r,    Gb::adc_a_r,    Gb::adc_a_r,    Gb::adc_a_r,
-    Gb::sub_a_r,    Gb::sub_a_r,    Gb::sub_a_r,    Gb::sub_a_r,    Gb::sub_a_r,    Gb::sub_a_r,    Gb::sub_a_r,    Gb::sub_a_r,    /* 9X */
-    Gb::sbc_a_r,    Gb::sbc_a_r,    Gb::sbc_a_r,    Gb::sbc_a_r,    Gb::sbc_a_r,    Gb::sbc_a_r,    Gb::sbc_a_r,    Gb::sbc_a_r,
-    Gb::and_a_r,    Gb::and_a_r,    Gb::and_a_r,    Gb::and_a_r,    Gb::and_a_r,    Gb::and_a_r,    Gb::and_a_r,    Gb::and_a_r,    /* aX */
-    Gb::xor_a_r,    Gb::xor_a_r,    Gb::xor_a_r,    Gb::xor_a_r,    Gb::xor_a_r,    Gb::xor_a_r,    Gb::xor_a_r,    Gb::xor_a_r,
-    Gb::or_a_r,     Gb::or_a_r,     Gb::or_a_r,     Gb::or_a_r,     Gb::or_a_r,     Gb::or_a_r,     Gb::or_a_r,     Gb::or_a_r,     /* bX */
-    Gb::cp_a_r,     Gb::cp_a_r,     Gb::cp_a_r,     Gb::cp_a_r,     Gb::cp_a_r,     Gb::cp_a_r,     Gb::cp_a_r,     Gb::cp_a_r,
-    Gb::ret_cc,     Gb::pop_rr,     Gb::jp_cc_a16,  Gb::jp_a16,     Gb::call_cc_a16,Gb::push_rr,    Gb::add_a_d8,   Gb::rst,        /* cX */
-    Gb::ret_cc,     Gb::ret,        Gb::jp_cc_a16,  Gb::cb_prefix,  Gb::call_cc_a16,Gb::call_a16,   Gb::adc_a_d8,   Gb::rst,
-    Gb::ret_cc,     Gb::pop_rr,     Gb::jp_cc_a16,  Gb::ill,        Gb::call_cc_a16,Gb::push_rr,    Gb::sub_a_d8,   Gb::rst,        /* dX */
-    Gb::ret_cc,     Gb::reti,       Gb::jp_cc_a16,  Gb::ill,        Gb::call_cc_a16,Gb::ill,        Gb::sbc_a_d8,   Gb::rst,
-    Gb::ld_da8_a,   Gb::pop_rr,     Gb::ld_dc_a,    Gb::ill,        Gb::ill,        Gb::push_rr,    Gb::and_a_d8,   Gb::rst,        /* eX */
-    Gb::add_sp_r8,  Gb::jp_hl,      Gb::ld_da16_a,  Gb::ill,        Gb::ill,        Gb::ill,        Gb::xor_a_d8,   Gb::rst,
-    Gb::ld_a_da8,   Gb::pop_rr,     Gb::ld_a_dc,    Gb::di,         Gb::ill,        Gb::push_rr,    Gb::or_a_d8,    Gb::rst,        /* fX */
-    Gb::ld_hl_sp_r8,Gb::ld_sp_hl,   Gb::ld_a_da16,  Gb::ei,         Gb::ill,        Gb::ill,        Gb::cp_a_d8,    Gb::rst,
-];
-
 impl Gb {
+    #[inline(always)]
+    fn dispatch_opcode(&mut self, opcode: u8) {
+        match opcode {
+            0x00 | 0x49 | 0x52 | 0x5B | 0x64 | 0x6D | 0x7F => {}
+            0x01 | 0x11 | 0x21 | 0x31 => self.ld_rr_d16(opcode),
+            0x02 | 0x12 => self.ld_drr_a(opcode),
+            0x03 | 0x13 | 0x23 | 0x33 => self.inc_rr(opcode),
+            0x04 | 0x14 | 0x24 | 0x3C => self.inc_hr(opcode),
+            0x05 | 0x15 | 0x25 | 0x3D => self.dec_hr(opcode),
+            0x06 | 0x16 | 0x26 | 0x3E => self.ld_hr_d8(opcode),
+            0x07 => self.rlca(opcode),
+            0x08 => self.ld_da16_sp(opcode),
+            0x09 | 0x19 | 0x29 | 0x39 => self.add_hl_rr(opcode),
+            0x0A | 0x1A => self.ld_a_drr(opcode),
+            0x0B | 0x1B | 0x2B | 0x3B => self.dec_rr(opcode),
+            0x0C | 0x1C | 0x2C => self.inc_lr(opcode),
+            0x0D | 0x1D | 0x2D => self.dec_lr(opcode),
+            0x0E | 0x1E | 0x2E => self.ld_lr_d8(opcode),
+            0x0F => self.rrca(opcode),
+            0x10 => self.stop(opcode),
+            0x17 => self.rla(opcode),
+            0x18 => self.jr_r8(opcode),
+            0x1F => self.rra(opcode),
+            0x20 | 0x28 | 0x30 | 0x38 => self.jr_cc_r8(opcode),
+            0x22 => self.ld_dhli_a(opcode),
+            0x27 => self.daa(opcode),
+            0x2A => self.ld_a_dhli(opcode),
+            0x2F => self.cpl(opcode),
+            0x32 => self.ld_dhld_a(opcode),
+            0x34 => self.inc_dhl(opcode),
+            0x35 => self.dec_dhl(opcode),
+            0x36 => self.ld_dhl_d8(opcode),
+            0x37 => self.scf(opcode),
+            0x3A => self.ld_a_dhld(opcode),
+            0x3F => self.ccf(opcode),
+            0x40 => self.ld_b_b(opcode),
+            0x41 => self.ld_b_c(opcode),
+            0x42 => self.ld_b_d(opcode),
+            0x43 => self.ld_b_e(opcode),
+            0x44 => self.ld_b_h(opcode),
+            0x45 => self.ld_b_l(opcode),
+            0x46 => self.ld_b_dhl(opcode),
+            0x47 => self.ld_b_a(opcode),
+            0x48 => self.ld_c_b(opcode),
+            0x4A => self.ld_c_d(opcode),
+            0x4B => self.ld_c_e(opcode),
+            0x4C => self.ld_c_h(opcode),
+            0x4D => self.ld_c_l(opcode),
+            0x4E => self.ld_c_dhl(opcode),
+            0x4F => self.ld_c_a(opcode),
+            0x50 => self.ld_d_b(opcode),
+            0x51 => self.ld_d_c(opcode),
+            0x53 => self.ld_d_e(opcode),
+            0x54 => self.ld_d_h(opcode),
+            0x55 => self.ld_d_l(opcode),
+            0x56 => self.ld_d_dhl(opcode),
+            0x57 => self.ld_d_a(opcode),
+            0x58 => self.ld_e_b(opcode),
+            0x59 => self.ld_e_c(opcode),
+            0x5A => self.ld_e_d(opcode),
+            0x5C => self.ld_e_h(opcode),
+            0x5D => self.ld_e_l(opcode),
+            0x5E => self.ld_e_dhl(opcode),
+            0x5F => self.ld_e_a(opcode),
+            0x60 => self.ld_h_b(opcode),
+            0x61 => self.ld_h_c(opcode),
+            0x62 => self.ld_h_d(opcode),
+            0x63 => self.ld_h_e(opcode),
+            0x65 => self.ld_h_l(opcode),
+            0x66 => self.ld_h_dhl(opcode),
+            0x67 => self.ld_h_a(opcode),
+            0x68 => self.ld_l_b(opcode),
+            0x69 => self.ld_l_c(opcode),
+            0x6A => self.ld_l_d(opcode),
+            0x6B => self.ld_l_e(opcode),
+            0x6C => self.ld_l_h(opcode),
+            0x6E => self.ld_l_dhl(opcode),
+            0x6F => self.ld_l_a(opcode),
+            0x70 => self.ld_dhl_b(opcode),
+            0x71 => self.ld_dhl_c(opcode),
+            0x72 => self.ld_dhl_d(opcode),
+            0x73 => self.ld_dhl_e(opcode),
+            0x74 => self.ld_dhl_h(opcode),
+            0x75 => self.ld_dhl_l(opcode),
+            0x76 => self.halt(opcode),
+            0x77 => self.ld_dhl_a(opcode),
+            0x78 => self.ld_a_b(opcode),
+            0x79 => self.ld_a_c(opcode),
+            0x7A => self.ld_a_d(opcode),
+            0x7B => self.ld_a_e(opcode),
+            0x7C => self.ld_a_h(opcode),
+            0x7D => self.ld_a_l(opcode),
+            0x7E => self.ld_a_dhl(opcode),
+            0x80..=0x87 => self.add_a_r(opcode),
+            0x88..=0x8F => self.adc_a_r(opcode),
+            0x90..=0x97 => self.sub_a_r(opcode),
+            0x98..=0x9F => self.sbc_a_r(opcode),
+            0xA0..=0xA7 => self.and_a_r(opcode),
+            0xA8..=0xAF => self.xor_a_r(opcode),
+            0xB0..=0xB7 => self.or_a_r(opcode),
+            0xB8..=0xBF => self.cp_a_r(opcode),
+            0xC0 | 0xC8 | 0xD0 | 0xD8 => self.ret_cc(opcode),
+            0xC1 | 0xD1 | 0xE1 | 0xF1 => self.pop_rr(opcode),
+            0xC2 | 0xCA | 0xD2 | 0xDA => self.jp_cc_a16(opcode),
+            0xC3 => self.jp_a16(opcode),
+            0xC4 | 0xCC | 0xD4 | 0xDC => self.call_cc_a16(opcode),
+            0xC5 | 0xD5 | 0xE5 | 0xF5 => self.push_rr(opcode),
+            0xC6 => self.add_a_d8(opcode),
+            0xC7 | 0xCF | 0xD7 | 0xDF | 0xE7 | 0xEF | 0xF7 | 0xFF => self.rst(opcode),
+            0xC9 => self.ret(opcode),
+            0xCB => self.cb_prefix(opcode),
+            0xCD => self.call_a16(opcode),
+            0xCE => self.adc_a_d8(opcode),
+            0xD6 => self.sub_a_d8(opcode),
+            0xD9 => self.reti(opcode),
+            0xDE => self.sbc_a_d8(opcode),
+            0xE0 => self.ld_da8_a(opcode),
+            0xE2 => self.ld_dc_a(opcode),
+            0xE6 => self.and_a_d8(opcode),
+            0xE8 => self.add_sp_r8(opcode),
+            0xE9 => self.jp_hl(opcode),
+            0xEA => self.ld_da16_a(opcode),
+            0xEE => self.xor_a_d8(opcode),
+            0xF0 => self.ld_a_da8(opcode),
+            0xF2 => self.ld_a_dc(opcode),
+            0xF3 => self.di(opcode),
+            0xF6 => self.or_a_d8(opcode),
+            0xF8 => self.ld_hl_sp_r8(opcode),
+            0xF9 => self.ld_sp_hl(opcode),
+            0xFA => self.ld_a_da16(opcode),
+            0xFB => self.ei(opcode),
+            0xFE => self.cp_a_d8(opcode),
+            0xD3 | 0xDB | 0xDD | 0xE3 | 0xE4 | 0xEB | 0xEC | 0xED | 0xF4 | 0xFC | 0xFD => {
+                self.ill(opcode);
+            }
+        }
+    }
+
     pub(crate) fn cpu_run(&mut self) {
+        let needs_timing_sync = (self.interrupt_enable & 0x10) != 0
+            && self.ime
+            && self.active_batch.deferred_steps == 0
+            && self.cycles_since_last_sync >= (LCDC_PERIOD / 3) as u64;
+        if !self.stopped
+            && !self.halted
+            && !self.ime_toggle
+            && !needs_timing_sync
+            && !(self.ime
+                && (self.interrupt_enable & self.io_registers[IO_IF as usize] & 0x1F) != 0)
+        {
+            self.just_halted = false;
+            let pc = self.pc_post_inc();
+            let opcode = self.cycle_read(pc);
+            if self.hdma_on {
+                self.wait_pass.clean = false;
+                self.bus_hdma_run();
+            }
+            if self.halt_bug {
+                self.wait_pass.clean = false;
+                self.pc_dec();
+                self.halt_bug = false;
+            }
+            self.dispatch_opcode(opcode);
+            self.flush_pending_cycles();
+            if self.pc() <= pc {
+                self.wait_pass_end();
+            }
+            return;
+        }
+        self.cpu_run_slow();
+    }
+
+    pub(crate) fn cpu_run_burst(&mut self) {
+        let needs_timing_sync = (self.interrupt_enable & 0x10) != 0
+            && self.ime
+            && self.active_batch.deferred_steps == 0
+            && self.cycles_since_last_sync >= (LCDC_PERIOD / 3) as u64;
+        if !self.stopped
+            && !self.halted
+            && !self.ime_toggle
+            && !needs_timing_sync
+            && !(self.ime
+                && (self.interrupt_enable & self.io_registers[IO_IF as usize] & 0x1F) != 0)
+        {
+            loop {
+                self.just_halted = false;
+                let pc = self.pc_post_inc();
+                let opcode = self.cycle_read(pc);
+                if self.hdma_on {
+                    self.wait_pass.clean = false;
+                    self.bus_hdma_run();
+                }
+                if self.halt_bug {
+                    self.wait_pass.clean = false;
+                    self.pc_dec();
+                    self.halt_bug = false;
+                }
+                self.dispatch_opcode(opcode);
+                self.flush_pending_cycles();
+                if self.pc() <= pc {
+                    self.wait_pass_end();
+                }
+                if self.active_batch.quiet_budget == 0
+                    || self.cycles_since_run != 0
+                    || self.halted
+                    || self.stopped
+                    || self.ime_toggle
+                    || (self.ime
+                        && (self.interrupt_enable & self.io_registers[IO_IF as usize] & 0x1F) != 0)
+                {
+                    return;
+                }
+            }
+        }
+        self.cpu_run_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cpu_run_slow(&mut self) {
         if self.stopped {
             self.wait_pass.clean = false;
+            self.invalidate_or_flush_quiet();
             self.bus_timing_sync();
             self.bus_advance_cycles(4);
             if (self.io_registers[IO_JOYP as usize] & 0x30) != 0x30 {
@@ -1778,6 +2011,7 @@ impl Gb {
         // and then the step in which something may, below.
         if self.halted {
             self.wait_pass.clean = false;
+            self.invalidate_or_flush_quiet();
             let quiet_steps = self.bus_halt_quiet_steps();
             if quiet_steps != 0 {
                 self.advance_halted_quietly(quiet_steps);
@@ -1821,6 +2055,7 @@ impl Gb {
         /* Call interrupt */
         else if effective_ime && interrupt_queue != 0 {
             self.wait_pass.clean = false;
+            self.invalidate_or_flush_quiet();
             self.halted = false;
             if self.hdma_on_hblank
                 && (self.io_registers[IO_STAT as usize] & 3) == 0
@@ -1886,7 +2121,7 @@ impl Gb {
                 self.pc_dec();
                 self.halt_bug = false;
             }
-            OPCODES[opcode as usize](self, opcode);
+            self.dispatch_opcode(opcode);
             self.flush_pending_cycles();
             // Not in SameBoy: going back in the program ends a pass of a loop,
             // which may be one that waits.

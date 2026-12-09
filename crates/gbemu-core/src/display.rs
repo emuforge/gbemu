@@ -68,10 +68,10 @@ const SPREAD: [u16; 256] = {
 struct LineColors<'a> {
     /// `background_palettes_rgb[pixel + (attributes & 7) * 4]`, the pixel through
     /// BGP outside CGB mode, at `[(attributes & 7) * 4 + the tile's pixel]`.
-    background: [u32; 32],
+    background: &'a [u32; 32],
     /// `object_palettes_rgb[pixel + palette * 4]`, the pixel through OBP0 or
     /// OBP1 outside CGB mode, at `[palette * 4 + the object's pixel]`.
-    object: [u32; 32],
+    object: &'a [u32; 32],
     /// The objects' pixels, when there are any.
     objects: Option<&'a [ObjectPixel; 160 + 16]>,
     /// LCDC's BG enable bit.
@@ -91,21 +91,38 @@ impl LineColors<'_> {
         data1: u8,
         attributes: u8,
     ) {
-        let colors = &self.background[(attributes & 7) as usize * 4..][..4];
+        let base = (attributes & 7) as usize * 4;
+        let colors = [
+            self.background[base],
+            self.background[base + 1],
+            self.background[base + 2],
+            self.background[base + 3],
+        ];
         let pixels = SPREAD[data0 as usize] | (SPREAD[data1 as usize] << 1);
-        let dots = &mut line[x..x + count];
         let Some(objects) = self.objects else {
-            for (i, dot) in dots.iter_mut().enumerate() {
+            if count == 8 {
+                let dots: &mut [u32; 8] = (&mut line[x..x + 8]).try_into().unwrap();
+                dots[0] = colors[(pixels & 3) as usize];
+                dots[1] = colors[((pixels >> 2) & 3) as usize];
+                dots[2] = colors[((pixels >> 4) & 3) as usize];
+                dots[3] = colors[((pixels >> 6) & 3) as usize];
+                dots[4] = colors[((pixels >> 8) & 3) as usize];
+                dots[5] = colors[((pixels >> 10) & 3) as usize];
+                dots[6] = colors[((pixels >> 12) & 3) as usize];
+                dots[7] = colors[((pixels >> 14) & 3) as usize];
+                return;
+            }
+            for (i, dot) in line[x..x + count].iter_mut().enumerate() {
                 *dot = colors[((pixels >> (2 * i)) & 3) as usize];
             }
             return;
         };
+        let dots = &mut line[x..x + count];
+        let attr_pri = (attributes & 0x80) != 0;
         for (i, (dot, object)) in dots.iter_mut().zip(&objects[x + 8..]).enumerate() {
             let pixel = (pixels >> (2 * i)) & 3;
             *dot = if object.pixel != 0
-                && (pixel == 0
-                    || !(object.bg_priority || (attributes & 0x80) != 0)
-                    || !self.bg_enabled)
+                && (pixel == 0 || !(object.bg_priority || attr_pri) || !self.bg_enabled)
             {
                 self.object[(object.palette * 4 + object.pixel) as usize]
             } else {
@@ -812,6 +829,7 @@ impl Gb {
 
     /// `render_pixel_if_possible`: pops a pixel from the FIFOs, mixes it and
     /// draws it.
+    #[inline(always)]
     fn render_pixel_if_possible(&mut self) {
         let mut fifo_item: FifoItem;
         let mut oam_fifo_item = FifoItem::default();
@@ -897,35 +915,27 @@ impl Gb {
         // Left out: the Super Game Boy's screen buffer and the ICD pixel callback.
         let dest = self.lcd_x as usize + self.current_line as usize * WIDTH as usize;
 
-        {
-            let mut pixel = if bg_enabled { fifo_item.pixel } else { 0 };
-            if pixel != 0 && bg_priority {
-                draw_oam = false;
-            }
-            if !self.cgb_mode {
-                pixel = (self.io_registers[IO_BGP as usize] >> (pixel << 1)) & 3;
-            }
-            if self.cgb_palettes_ppu_blocked {
-                self.screen[dest] = self.rgb_encode(0, 0, 0);
-            } else {
-                self.screen[dest] =
-                    self.background_palettes_rgb[(fifo_item.palette * 4 + pixel) as usize];
-            }
+        let mut bg_pixel = if bg_enabled { fifo_item.pixel } else { 0 };
+        if bg_pixel != 0 && bg_priority {
+            draw_oam = false;
         }
-
-        if draw_oam {
+        if self.cgb_palettes_ppu_blocked {
+            self.screen[dest] = self.rgb_encode(0, 0, 0);
+        } else if draw_oam {
             let mut pixel = oam_fifo_item.pixel;
             if !self.cgb_mode {
                 /* Todo: Verify access timings */
                 let register = if oam_fifo_item.palette != 0 { IO_OBP1 } else { IO_OBP0 };
                 pixel = (self.io_registers[register as usize] >> (pixel << 1)) & 3;
             }
-            if self.cgb_palettes_ppu_blocked {
-                self.screen[dest] = self.rgb_encode(0, 0, 0);
-            } else {
-                self.screen[dest] =
-                    self.object_palettes_rgb[(oam_fifo_item.palette * 4 + pixel) as usize];
+            self.screen[dest] =
+                self.object_palettes_rgb[(oam_fifo_item.palette * 4 + pixel) as usize];
+        } else {
+            if !self.cgb_mode {
+                bg_pixel = (self.io_registers[IO_BGP as usize] >> (bg_pixel << 1)) & 3;
             }
+            self.screen[dest] =
+                self.background_palettes_rgb[(fifo_item.palette * 4 + bg_pixel) as usize];
         }
 
         self.position_in_line = self.position_in_line.wrapping_add(1);
@@ -1406,30 +1416,36 @@ impl Gb {
 
         // object_palettes_rgb[pixel + palette * 4], the pixel through OBP0 or
         // OBP1 outside CGB mode, at [palette * 4 + the object's pixel].
-        let mut object_colors = [0u32; 32];
-        if any_object {
-            for palette in 0..if self.cgb_mode { 8 } else { 2 } {
-                for pixel in 0..4 {
-                    let mapped = if self.cgb_mode {
-                        pixel
-                    } else {
-                        (self.io_registers[(IO_OBP0 + palette) as usize] >> (pixel << 1)) & 3
-                    };
-                    object_colors[(palette * 4 + pixel) as usize] =
-                        self.object_palettes_rgb[(mapped + palette * 4) as usize];
+        let mut dmg_object_colors = [0u32; 32];
+        let object_colors: &[u32; 32] = if self.cgb_mode {
+            &self.object_palettes_rgb
+        } else {
+            if any_object {
+                for palette in 0..2 {
+                    let obp = self.io_registers[(IO_OBP0 + palette) as usize];
+                    for pixel in 0..4 {
+                        let mapped = (obp >> (pixel << 1)) & 3;
+                        dmg_object_colors[(palette * 4 + pixel) as usize] =
+                            self.object_palettes_rgb[(mapped + palette * 4) as usize];
+                    }
                 }
             }
-        }
+            &dmg_object_colors
+        };
 
         if self.background_disabled || (!self.cgb_mode && (lcdc & LCDC_BG_EN) == 0) {
             let bg = self.background_palettes_rgb
                 [if self.cgb_mode { 0 } else { (self.io_registers[IO_BGP as usize] & 3) as usize }];
-            for (dot, object) in line.iter_mut().zip(&object_buffer[8..]) {
-                *dot = if object.pixel != 0 {
-                    object_colors[(object.palette * 4 + object.pixel) as usize]
-                } else {
-                    bg
-                };
+            if any_object {
+                for (dot, object) in line.iter_mut().zip(&object_buffer[8..]) {
+                    *dot = if object.pixel != 0 {
+                        object_colors[(object.palette * 4 + object.pixel) as usize]
+                    } else {
+                        bg
+                    };
+                }
+            } else {
+                line.fill(bg);
             }
             self.screen[start..start + WIDTH as usize].copy_from_slice(&line);
             return;
@@ -1438,18 +1454,20 @@ impl Gb {
         // background_palettes_rgb[pixel + (attributes & 7) * 4], the pixel through
         // BGP outside CGB mode, at [(attributes & 7) * 4 + the tile's pixel]. Only a
         // CGB reads attributes.
-        let mut background_colors = [0u32; 32];
-        for palette in 0..if self.is_cgb() { 8 } else { 1 } {
-            for pixel in 0..4 {
-                let mapped = if self.cgb_mode {
-                    pixel
-                } else {
-                    (self.io_registers[IO_BGP as usize] >> (pixel << 1)) & 3
-                };
-                background_colors[(palette * 4 + pixel) as usize] =
-                    self.background_palettes_rgb[(mapped + palette * 4) as usize];
+        let mut dmg_bg_colors = [0u32; 32];
+        let background_colors: &[u32; 32] = if self.cgb_mode {
+            &self.background_palettes_rgb
+        } else {
+            let bgp = self.io_registers[IO_BGP as usize];
+            for palette in 0..if self.is_cgb() { 8 } else { 1 } {
+                for pixel in 0..4 {
+                    let mapped = (bgp >> (pixel << 1)) & 3;
+                    dmg_bg_colors[(palette * 4 + pixel) as usize] =
+                        self.background_palettes_rgb[(mapped + palette * 4) as usize];
+                }
             }
-        }
+            &dmg_bg_colors
+        };
         let colors = LineColors {
             background: background_colors,
             object: object_colors,
@@ -1956,6 +1974,8 @@ impl Gb {
     }
 
     /// `GB_display_run`, all of it: see [`Gb::display_run`].
+    #[cold]
+    #[inline(never)]
     fn display_run_full(&mut self, mut cycles: u32, mut force: bool) {
         if self.wy_triggered {
             self.wy_check_scheduled = false;
@@ -3211,12 +3231,13 @@ fn fifo_clear(fifo: &mut Fifo) {
 
 /// `fifo_pop`: SameBoy returns a pointer into the FIFO, which is read before
 /// the FIFO is written again; here it is a copy.
+#[inline(always)]
 fn fifo_pop(fifo: &mut Fifo) -> FifoItem {
     debug_assert!(fifo.size != 0);
     debug_assert!(fifo.size <= 8);
-    let ret = fifo.fifo[fifo.read_end as usize];
-    fifo.read_end = fifo.read_end.wrapping_add(1);
-    fifo.read_end &= (FIFO_LENGTH - 1) as u8;
+    let idx = fifo.read_end as usize & (FIFO_LENGTH - 1);
+    let ret = fifo.fifo[idx];
+    fifo.read_end = (idx as u8).wrapping_add(1) & (FIFO_LENGTH - 1) as u8;
     fifo.size = fifo.size.wrapping_sub(1);
     ret
 }
@@ -3334,11 +3355,9 @@ fn scale_channel_with_curve_agb(x: u8) -> u8 {
 }
 
 /// `flip`: the bits of a byte in reverse order.
-fn flip(mut x: u8) -> u8 {
-    x = (x & 0xF0) >> 4 | (x & 0x0F) << 4;
-    x = (x & 0xCC) >> 2 | (x & 0x33) << 2;
-    x = (x & 0xAA) >> 1 | (x & 0x55) << 1;
-    x
+#[inline(always)]
+fn flip(x: u8) -> u8 {
+    x.reverse_bits()
 }
 
 #[cfg(test)]

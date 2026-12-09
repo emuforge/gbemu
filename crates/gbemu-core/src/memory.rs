@@ -121,6 +121,7 @@ impl Gb {
         }
 
         if (0xFE00..0xFF00).contains(&address) {
+            self.invalidate_or_flush_quiet();
             self.display_sync();
             if self.accessed_oam_row != 0xFF && self.accessed_oam_row >= 8 {
                 let base = self.accessed_oam_row as usize;
@@ -799,7 +800,43 @@ impl Gb {
         self.hram[(addr - 0xFF80) as usize]
     }
 
-    pub(crate) fn read_memory(&mut self, mut addr: u16) -> u8 {
+    #[inline(always)]
+    pub(crate) fn read_memory(&mut self, addr: u16) -> u8 {
+        if self.dma_current_dest == 0xA1 && !self.returned_open_bus {
+            if addr < 0x8000 {
+                if self.rom_size != 0 && (addr >= 0x4000 || self.boot_rom_finished) {
+                    let bank = if addr < 0x4000 { self.mbc_rom0_bank } else { self.mbc_rom_bank };
+                    let effective = (addr as u32 & 0x3FFF) + bank as u32 * 0x4000;
+                    let data = self.rom[(effective & (self.rom_size - 1)) as usize];
+                    self.data_bus = data;
+                    self.data_bus_decay_countdown = self.data_bus_decay;
+                    self.active_batch.data_bus_decay_step = self.active_batch.deferred_steps;
+                    return data;
+                }
+            } else if (0xC000..0xE000).contains(&addr) {
+                let idx = if addr < 0xD000 {
+                    addr as usize & 0x0FFF
+                } else {
+                    (addr as usize & 0x0FFF) + self.cgb_ram_bank as usize * 0x1000
+                };
+                let data = self.ram[idx];
+                if !self.is_cgb() {
+                    self.data_bus = data;
+                    self.data_bus_decay_countdown = self.data_bus_decay;
+                    self.active_batch.data_bus_decay_step = self.active_batch.deferred_steps;
+                }
+                return data;
+            } else if (0xFF80..0xFFFF).contains(&addr) {
+                return self.hram[(addr - 0xFF80) as usize];
+            }
+        }
+        self.read_memory_slow(addr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_memory_slow(&mut self, mut addr: u16) -> u8 {
+        self.invalidate_or_flush_quiet_slow_mem();
         // Left out: watchpoints.
         if self.is_addr_in_dma_use(addr) {
             if self.is_cgb()
@@ -1770,7 +1807,34 @@ impl Gb {
         self.hram[(addr - 0xFF80) as usize] = value;
     }
 
-    pub(crate) fn write_memory(&mut self, mut addr: u16, value: u8) {
+    #[inline(always)]
+    pub(crate) fn write_memory(&mut self, addr: u16, value: u8) {
+        if self.dma_current_dest == 0xA1 && self.boot_rom_finished {
+            if (0xC000..0xE000).contains(&addr) {
+                let idx = if addr < 0xD000 {
+                    addr as usize & 0x0FFF
+                } else {
+                    (addr as usize & 0x0FFF) + self.cgb_ram_bank as usize * 0x1000
+                };
+                self.ram[idx] = value;
+                if !self.is_cgb() {
+                    self.data_bus = value;
+                    self.data_bus_decay_countdown = self.data_bus_decay;
+                    self.active_batch.data_bus_decay_step = self.active_batch.deferred_steps;
+                }
+                return;
+            } else if (0xFF80..0xFFFF).contains(&addr) {
+                self.hram[(addr - 0xFF80) as usize] = value;
+                return;
+            }
+        }
+        self.write_memory_slow(addr, value);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_memory_slow(&mut self, mut addr: u16, value: u8) {
+        self.invalidate_or_flush_quiet_slow_mem();
         // Left out: watchpoints.
         if self.bus_for_addr(addr) == Bus::Main && addr < 0xFF00 {
             self.data_bus = value;

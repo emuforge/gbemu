@@ -1350,7 +1350,7 @@ impl Gb {
     /// Whether `apu_run(false)` runs `cycles` now: SameBoy's conditions in
     /// `GB_apu_run`. SameBoy also runs at once while the wave channel plays; here
     /// that waits for `apu_catch_up_wave`.
-    #[inline]
+    #[inline(always)]
     fn apu_has_to_run(&self, cycles: u16, clock_rate: u32) -> bool {
         ((cycles as u32).wrapping_add(self.apu_output.cycles_since_render)
             >= self.apu_output.max_cycles_per_sample)
@@ -1361,7 +1361,7 @@ impl Gb {
     /// Not in SameBoy: the part of `apu_has_to_run` that does not depend on the
     /// time. While it holds, `apu_run(false)` runs at every call (the halted
     /// fast path in `timing.rs` takes no step then).
-    #[inline]
+    #[inline(always)]
     pub(crate) fn apu_runs_every_call(&self) -> bool {
         (self.apu.square_sweep_calculate_countdown != 0
             || self.apu.channel_1_restart_hold != 0
@@ -1376,7 +1376,7 @@ impl Gb {
 
     /// `GB_apu_run(gb, false)`, with its first test where it is called, so that
     /// a step that leaves the cycles waiting costs no call.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn apu_run_if_needed(&mut self) {
         if self.apu_has_to_run(self.apu.apu_cycles, self.get_clock_rate()) {
             self.apu_run(false);
@@ -1385,6 +1385,7 @@ impl Gb {
 
     /// `GB_apu_run`: runs the APU for the cycles in `apu.apu_cycles`. Unless
     /// `force` is set, it waits until something has to be done.
+    #[inline(never)]
     pub(crate) fn apu_run(&mut self, force: bool) {
         let clock_rate = self.get_clock_rate();
         let orig_force = force;
@@ -3123,13 +3124,15 @@ fn band_limited_update_unfiltered(band_limited: &mut BandLimited, input: &Sample
     band_limited.buffer[offset].right += delta.right * BAND_LIMITED_ONE;
 }
 
+#[inline(always)]
 fn band_limited_read(band_limited: &mut BandLimited, output: &mut Sample, multiplier: u32) {
-    let pos = band_limited.pos as usize;
+    let len_mask = band_limited.buffer.len() - 1;
+    let pos = band_limited.pos as usize & len_mask;
     band_limited.output.left += band_limited.buffer[pos].left;
     band_limited.output.right += band_limited.buffer[pos].right;
 
     band_limited.buffer[pos] = StereoI32 { left: 0, right: 0 };
-    band_limited.pos = ((pos + 1) & (band_limited.buffer.len() - 1)) as u8;
+    band_limited.pos = ((pos + 1) & len_mask) as u8;
 
     // In C the int32_t is converted to the uint32_t multiplier's type, so this
     // is an unsigned product and division; the low 16 bits are kept.

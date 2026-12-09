@@ -129,14 +129,26 @@ impl Gb {
             || (self.cartridge_type.mbc_type == MbcType::Huc1 && self.huc1.ir_mode)
             || (self.cartridge_type.mbc_type == MbcType::Huc3 && self.huc3.mode == 0xE);
 
-        // Not sensing, with both counts at 0: the code below keeps them at 0 (each is
-        // lowered and clamped to 0), and `input` ends false, so only
-        // `effective_ir_input` is set. `ir_noise` changes nothing.
-        if !is_sensing && self.ir_warmup == 0 && self.ir_decay == 0 {
+        // Not sensing with both counts at 0, or sensing fully warmed up with no
+        // input and zero decay: the code below keeps both counts clamped and
+        // sets `effective_ir_input = false`, never calling `ir_noise`.
+        if self.ir_decay == 0
+            && ((!is_sensing && self.ir_warmup == 0)
+                || (is_sensing
+                    && self.ir_warmup == IR_WARMUP_MAX
+                    && !self.infrared_input
+                    && !self.cart_ir
+                    && (self.io_registers[IO_RP as usize] & 1) == 0))
+        {
             self.effective_ir_input = false;
             return;
         }
+        self.ir_run_slow(cycles, is_sensing);
+    }
 
+    #[cold]
+    #[inline(never)]
+    fn ir_run_slow(&mut self, cycles: u32, is_sensing: bool) {
         let mut input =
             self.infrared_input || self.cart_ir || (self.io_registers[IO_RP as usize] & 1) != 0;
         if is_sensing {
@@ -252,7 +264,55 @@ impl Gb {
 
     /// `timers_run`: the DIV state machine, which steps DIV and TIMA and clocks
     /// the APU.
+    #[inline(always)]
     fn timers_run(&mut self, cycles: u8) {
+        // Fast path: running normally at state 2 (div_cycles in -3..=0) with a
+        // 4-cycle M-cycle.
+        if !self.stopped
+            && self.div_state == 2
+            && cycles == 4
+            && (-3..=0).contains(&self.div_cycles)
+        {
+            if self.apu.pending_envelope_tick {
+                self.apu_delayed_envelope_tick();
+            }
+            if self.tima_reload_state != TIMA_RUNNING {
+                self.advance_tima_state_machine();
+            }
+            let old_div = self.div_counter;
+            let new_div = old_div.wrapping_add(4);
+            let triggers = old_div & !new_div;
+            let apu_bit: u16 = if self.cgb_double_speed { 0x2000 } else { 0x1000 };
+            let tac = self.io_registers[IO_TAC as usize];
+            let tac_bit: u16 =
+                if (tac & 4) != 0 { TAC_TRIGGER_BITS[(tac & 3) as usize] } else { 0 };
+            if (triggers & (tac_bit | self.serial_mask as u16 | apu_bit)) != 0
+                || ((!old_div & new_div) & apu_bit) != 0
+            {
+                self.set_internal_div_counter_slow(new_div);
+            } else {
+                self.div_counter = new_div;
+            }
+            let shift = (!self.cgb_double_speed) as u32;
+            self.apu.apu_cycles = self.apu.apu_cycles.wrapping_add(1 << shift);
+            self.apu_output.sample_cycles = self
+                .apu_output
+                .sample_cycles
+                .wrapping_add((self.apu_output.sample_rate << shift) << 1);
+            return;
+        }
+        self.timers_run_slow(cycles);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_internal_div_counter_slow(&mut self, value: u16) {
+        self.set_internal_div_counter(value);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn timers_run_slow(&mut self, cycles: u8) {
         if self.stopped {
             if self.is_cgb() {
                 self.apu.apu_cycles =
@@ -420,6 +480,11 @@ impl Gb {
         if self.cartridge_type.mbc_type != MbcType::Huc3 && !self.cartridge_type.has_rtc {
             return;
         }
+        self.rtc_run_active(cycles);
+    }
+
+    #[inline(never)]
+    fn rtc_run_active(&mut self, cycles: u32) {
         self.rtc_cycles = self.rtc_cycles.wrapping_add(cycles);
         let rtc_second_length = if self.rtc_second_length != 0 {
             self.rtc_second_length
@@ -494,7 +559,9 @@ impl Gb {
         self.dma_cycles = cycles as u16;
 
         self.timers_run(cycles);
-        self.camera_run(cycles);
+        if self.cartridge_type.mbc_type == MbcType::Camera {
+            self.camera_run(cycles);
+        }
 
         if self.speed_switch_halt_countdown != 0 {
             self.speed_switch_halt_countdown -= cycles as i32;
@@ -544,7 +611,9 @@ impl Gb {
             }
         }
 
-        self.joypad_run(cycles as u32);
+        if !self.joypad_is_stable || self.inputs_changed {
+            self.joypad_run(cycles as u32);
+        }
         self.apu_run_if_needed();
         self.display_run(cycles as u32, false);
         // `dma_run` returns at once while no OAM DMA runs (`dma_current_dest` is 0xA1),
@@ -582,8 +651,9 @@ impl Gb {
 }
 
 /// The first multiple of `m` (a power of two, at most 0x10000) above `value`.
+#[inline(always)]
 fn next_multiple(value: u32, m: u32) -> u32 {
-    (value / m + 1) * m
+    (value & !(m - 1)) + m
 }
 
 // Not in SameBoy: the halted CPU's quiet stretches.
@@ -623,7 +693,64 @@ impl Gb {
     /// `synced`: the CPU reads I/O registers that sync the display first
     /// (`display_sync`). Then the display must not act even at a sync, so a batch
     /// point counts as acting as soon as its cycles are positive.
+    #[inline(always)]
     pub(crate) fn quiet_steps(&self, synced: bool) -> u32 {
+        self.quiet_steps_inner(synced, false)
+    }
+
+    #[inline(always)]
+    fn quiet_steps_inner(&self, synced: bool, allow_mode3_active: bool) -> u32 {
+        // Check the display first: during non-batchable states or near an event it
+        // rejects immediately with no divisions.
+        let shift: u32 = if self.cgb_double_speed { 2 } else { 3 };
+        let unit: i64 = 1i64 << shift;
+        if self.wy_check_scheduled && (!self.wy_triggered || allow_mode3_active) {
+            return 0;
+        }
+        if self.delayed_glitch_hblank_interrupt && (self.current_line as u32) < LINES {
+            return 0;
+        }
+        let display_cycles = self.display_cycles as i64;
+        // Sleeping, it acts when display_cycles becomes positive; at a batch
+        // point, when it reaches the batch's length, or at a sync (display_run
+        // with 0 cycles and force) as soon as it is positive.
+        // During active CPU batching in dot-by-dot mode 3 (states 21, 27, 41,
+        // 20, 39, 40, 42), the PPU cannot finish mode 3 or fire a STAT IRQ
+        // (while WX != 166) for at least `pixels_left - 1` dots, so deferred
+        // cycles can be handed to `display_run(total, false)` in one batch.
+        let threshold: i64 = match self.display_state {
+            5 if !synced => 80 * 2,
+            3 if !synced => self.mode3_batching_length as i64 * 2,
+            21 | 27 | 41 | 20 | 39 | 40 | 42
+                if allow_mode3_active
+                    && !self.wx_166_interrupt_glitch
+                    && self.io_registers[IO_WX as usize] != 166 =>
+            {
+                let pos = self.position_in_line;
+                let pixels_left: i64 = if pos < 160 {
+                    (160 - pos) as i64
+                } else if pos >= 248 {
+                    160u8.wrapping_sub(pos) as i64
+                } else if pos >= 240 {
+                    168
+                } else {
+                    0
+                };
+                if pixels_left > 1 { (pixels_left - 1) * 2 + 1 } else { 1 }
+            }
+            _ => 1,
+        };
+        let mut display_room = threshold - 1 - display_cycles;
+        if self.io_registers[IO_LCDC as usize] & LCDC_ENABLE != 0 {
+            // display_run's end-of-line check.
+            display_room = display_room
+                .min((LINE_LENGTH * 2) as i64 - self.cycles_for_line as i64 * 2 - display_cycles);
+        }
+        if display_room < unit {
+            return 0;
+        }
+        let mut steps = (display_room >> shift) as u32;
+
         if self.speed_switch_countdown != 0
             || self.speed_switch_halt_countdown != 0
             || self.speed_switch_freeze != 0
@@ -645,7 +772,7 @@ impl Gb {
             return 0;
         }
         let div = self.div_counter as u32;
-        let ticks_to = |value: u32| (value - div).div_ceil(4);
+        let ticks_to = |value: u32| (value - div + 3) >> 2;
         // Both edges of the DIV-APU bit are APU events.
         let apu_bit = if self.cgb_double_speed { 0x2000 } else { 0x1000 };
         let mut event_tick = ticks_to(next_multiple(div, apu_bit));
@@ -661,35 +788,10 @@ impl Gb {
         if self.io_registers[IO_SC as usize] & 0x81 == 0x81 && self.serial_mask != 0 {
             event_tick = event_tick.min(ticks_to(next_multiple(div, self.serial_mask as u32 * 2)));
         }
-        let mut steps = event_tick - 1;
-
-        // The display, in its own units (8 MHz): 8 a step, 4 in double speed.
-        let unit: i64 = if self.cgb_double_speed { 4 } else { 8 };
-        if self.wy_check_scheduled && !self.wy_triggered {
+        steps = steps.min(event_tick - 1);
+        if steps == 0 {
             return 0;
         }
-        if self.delayed_glitch_hblank_interrupt && (self.current_line as u32) < LINES {
-            return 0;
-        }
-        let display_cycles = self.display_cycles as i64;
-        // Sleeping, it acts when display_cycles becomes positive; at a batch
-        // point, when it reaches the batch's length, or at a sync (display_run
-        // with 0 cycles and force) as soon as it is positive.
-        let threshold: i64 = match self.display_state {
-            5 if !synced => 80 * 2,
-            3 if !synced => self.mode3_batching_length as i64 * 2,
-            _ => 1,
-        };
-        let mut display_room = threshold - 1 - display_cycles;
-        if self.io_registers[IO_LCDC as usize] & LCDC_ENABLE != 0 {
-            // display_run's end-of-line check.
-            display_room = display_room
-                .min((LINE_LENGTH * 2) as i64 - self.cycles_for_line as i64 * 2 - display_cycles);
-        }
-        if display_room < unit {
-            return 0;
-        }
-        steps = steps.min((display_room / unit) as u32);
 
         // The infrared port, while it senses.
         if (self.model <= Model::CgbE && self.cgb_mode)
@@ -699,7 +801,13 @@ impl Gb {
             let is_sensing = (self.io_registers[IO_RP as usize] & 0xC0) == 0xC0
                 || (self.cartridge_type.mbc_type == MbcType::Huc1 && self.huc1.ir_mode)
                 || (self.cartridge_type.mbc_type == MbcType::Huc3 && self.huc3.mode == 0xE);
-            if is_sensing {
+            if is_sensing
+                && !(self.ir_warmup == IR_WARMUP_MAX
+                    && self.ir_decay == 0
+                    && !self.infrared_input
+                    && !self.cart_ir
+                    && (self.io_registers[IO_RP as usize] & 1) == 0)
+            {
                 return 0;
             }
         }
@@ -718,7 +826,7 @@ impl Gb {
             if rtc_room < unit {
                 return 0;
             }
-            steps = steps.min((rtc_room / unit) as u32);
+            steps = steps.min((rtc_room >> shift) as u32);
         }
 
         steps
@@ -753,7 +861,10 @@ impl Gb {
         // does not change. Nothing else reads these until the steps are over.
         let div = self.div_counter as u32;
         let new_div = div + 4 * steps;
-        let falling_edges = |bit: u32| new_div / (bit * 2) - div / (bit * 2);
+        let falling_edges = |bit: u32| {
+            let s = bit.trailing_zeros() + 1;
+            (new_div >> s) - (div >> s)
+        };
         let tac = self.io_registers[IO_TAC as usize];
         if tac & 4 != 0 {
             let edges = falling_edges(TAC_TRIGGER_BITS[(tac & 3) as usize] as u32);
@@ -936,6 +1047,11 @@ impl Gb {
     /// the same state.
     #[inline(never)]
     pub(crate) fn wait_pass_end(&mut self) {
+        if self.wait_pass.clean {
+            self.invalidate_or_flush_quiet();
+        } else {
+            self.sync_data_bus_decay();
+        }
         let pass = &self.wait_pass;
         let repeated = pass.clean
             && pass.registers == self.registers
@@ -1053,7 +1169,10 @@ impl Gb {
         // timers_run's ticks, one a step, as in advance_halted_quietly.
         let div = self.div_counter as u32;
         let new_div = div + 4 * steps;
-        let falling_edges = |bit: u32| new_div / (bit * 2) - div / (bit * 2);
+        let falling_edges = |bit: u32| {
+            let s = bit.trailing_zeros() + 1;
+            (new_div >> s) - (div >> s)
+        };
         let tac = self.io_registers[IO_TAC as usize];
         if tac & 4 != 0 {
             let edges = falling_edges(TAC_TRIGGER_BITS[(tac & 3) as usize] as u32);
@@ -1140,6 +1259,230 @@ impl Gb {
         {
             self.joyp_accessed = true;
         }
+    }
+}
+
+/// Not in SameBoy: state for deferring consecutive 4n-cycle M-cycles while the
+/// CPU executes pure ROM/WRAM/HRAM instructions inside a quiet stretch
+/// (`quiet_steps(false)` capped before the next APU run). Not part of saved
+/// state; always flushed before any peripheral access or at frame boundaries.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ActiveBatch {
+    /// True while inside `run_frame`, where active M-cycle batching is enabled.
+    pub(crate) enabled: bool,
+    /// Remaining 4-cycle steps that may be deferred without any peripheral
+    /// firing an event, APU run, or interrupt.
+    pub(crate) quiet_budget: u32,
+    /// Number of 4-cycle steps currently deferred and not yet applied to
+    /// peripherals.
+    pub(crate) deferred_steps: u32,
+    /// Number of `advance_cycles` calls deferred (used for `rumble_on/off_cycles`).
+    pub(crate) deferred_calls: u32,
+    /// `deferred_steps` value at the most recent `Bus::Main` access that reset
+    /// `data_bus_decay_countdown`.
+    pub(crate) data_bus_decay_step: u32,
+    /// The `cycles` argument of the most recent deferred `advance_cycles` call
+    /// (for `dma_cycles`).
+    pub(crate) last_dma_cycles: u8,
+    /// Instructions to wait before trying to refill `quiet_budget` again after
+    /// a slow-path memory access or failed refill, avoiding refill thrashing in
+    /// I/O-polling loops.
+    pub(crate) cooldown: u8,
+}
+
+impl ActiveBatch {
+    pub(crate) const NEW: ActiveBatch = ActiveBatch {
+        enabled: false,
+        quiet_budget: 0,
+        deferred_steps: 0,
+        deferred_calls: 0,
+        data_bus_decay_step: 0,
+        last_dma_cycles: 4,
+        cooldown: 0,
+    };
+}
+
+/// Set in a test to disable active M-cycle batching and step one M-cycle at a time.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXACT_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Not in SameBoy: batching consecutive 4n-cycle M-cycles during active CPU
+// execution across quiet stretches.
+impl Gb {
+    /// Applies any pending open-bus decay from deferred steps without flushing
+    /// the rest of the hardware.
+    #[inline(always)]
+    pub(crate) fn sync_data_bus_decay(&mut self) {
+        let decay_steps = self.active_batch.deferred_steps - self.active_batch.data_bus_decay_step;
+        if decay_steps != 0 {
+            self.active_batch.data_bus_decay_step = self.active_batch.deferred_steps;
+            if self.data_bus_decay_countdown != 0 {
+                let unit: u32 = if self.cgb_double_speed { 4 } else { 8 };
+                let decay = decay_steps * unit;
+                if self.data_bus_decay_countdown <= decay {
+                    self.data_bus_decay_countdown = 0;
+                    self.data_bus = 0xFF;
+                } else {
+                    self.data_bus_decay_countdown -= decay;
+                }
+            }
+        }
+    }
+
+    /// Recomputes `active_batch.quiet_budget` when currently 0 and safe to batch.
+    #[inline(never)]
+    pub(crate) fn refill_active_quiet_budget(&mut self) {
+        if !self.active_batch.enabled || self.active_batch.deferred_steps != 0 {
+            return;
+        }
+        #[cfg(test)]
+        if EXACT_ACTIVE.get() {
+            return;
+        }
+        if self.vblank_just_occured
+            || self.stopped
+            || self.halted
+            || self.hdma_on
+            || self.dma_current_dest != 0xA1
+            || self.cartridge_type.mbc_type == MbcType::Camera
+            || !self.boot_rom_finished
+            || self.returned_open_bus
+            || self.apu_runs_every_call()
+        {
+            return;
+        }
+        let mut quiet = self.quiet_steps_inner(false, true);
+        if quiet < 2 {
+            return;
+        }
+        // When the joypad interrupt is enabled with IME set, `cpu_run` calls
+        // `timing_sync()`, which is a no-op until `cycles_since_last_sync`
+        // reaches `LCDC_PERIOD / 3`. Cap strictly below that threshold so
+        // `timing_sync()` cannot fire mid-batch.
+        if (self.interrupt_enable & 0x10) != 0 {
+            let unit_shift: u32 = if self.cgb_double_speed { 2 } else { 3 };
+            let sync_room = ((LCDC_PERIOD / 3) as u64).saturating_sub(self.cycles_since_last_sync);
+            if sync_room <= (1u64 << unit_shift) {
+                return;
+            }
+            let sync_steps = ((sync_room - 1) >> unit_shift).min(u32::MAX as u64) as u32;
+            quiet = quiet.min(sync_steps);
+            if quiet < 2 {
+                return;
+            }
+        }
+        let shift = (!self.cgb_double_speed) as u32;
+        let so_far = self.apu.apu_cycles as u32 + self.apu_output.cycles_since_render;
+        let rem_render = self.apu_output.max_cycles_per_sample.saturating_sub(so_far);
+        let mut apu_due = (rem_render + ((1u32 << shift) - 1)) >> shift;
+        let sample_cycles = (self.apu_output.sample_rate << shift) << 1;
+        if sample_cycles != 0 && apu_due > 2 {
+            let rem_sample = self.get_clock_rate().saturating_sub(self.apu_output.sample_cycles);
+            // Avoid division when the quiet bound already fits before the next sample.
+            if (quiet as u64) * (sample_cycles as u64) >= rem_sample as u64 {
+                apu_due = apu_due.min(rem_sample.div_ceil(sample_cycles));
+            }
+        }
+        if apu_due <= 2 {
+            return;
+        }
+        let steps = quiet.min(apu_due - 1);
+        if steps >= 2 {
+            self.active_batch.quiet_budget = steps;
+        }
+    }
+
+    /// Invalidates any remaining quiet budget and flushes any deferred M-cycles
+    /// to hardware. Must be called before any peripheral/slow-memory access or
+    /// state transition.
+    #[inline(always)]
+    pub(crate) fn invalidate_or_flush_quiet(&mut self) {
+        self.active_batch.quiet_budget = 0;
+        if self.active_batch.deferred_steps != 0 {
+            self.flush_deferred_steps();
+        }
+    }
+
+    /// Like `invalidate_or_flush_quiet`, for slow-path memory accesses: if this
+    /// aborts a freshly refilled quiet stretch after fewer than 2 deferred
+    /// steps (or hits during an active cooldown), arm a short refill cooldown
+    /// so tight I/O-polling loops do not thrash `refill_active_quiet_budget`.
+    #[inline(always)]
+    pub(crate) fn invalidate_or_flush_quiet_slow_mem(&mut self) {
+        if (self.active_batch.quiet_budget != 0 && self.active_batch.deferred_steps < 2)
+            || self.active_batch.cooldown != 0
+        {
+            self.active_batch.cooldown = 6;
+        }
+        self.active_batch.quiet_budget = 0;
+        if self.active_batch.deferred_steps != 0 {
+            self.flush_deferred_steps();
+        }
+    }
+
+    /// Applies `active_batch.deferred_steps` 4-cycle steps to every peripheral
+    /// at once, matching the deferred `advance_cycles(4n)` calls.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn flush_deferred_steps(&mut self) {
+        let steps = self.active_batch.deferred_steps;
+        if steps == 0 {
+            return;
+        }
+        self.sync_data_bus_decay();
+        let calls = self.active_batch.deferred_calls;
+        let last_dma_cycles = self.active_batch.last_dma_cycles;
+        self.active_batch.deferred_steps = 0;
+        self.active_batch.deferred_calls = 0;
+        self.active_batch.data_bus_decay_step = 0;
+        self.active_batch.quiet_budget = 0;
+
+        let unit: u32 = if self.cgb_double_speed { 4 } else { 8 };
+        let total = steps * unit;
+
+        // Timer ticks, one per 4-cycle step (no TIMA overflow, no DIV-APU event,
+        // no active serial transfer bit). `bit` is always a power of two.
+        let div = self.div_counter as u32;
+        let new_div = div + 4 * steps;
+        let falling_edges = |bit: u32| {
+            let s = bit.trailing_zeros() + 1;
+            (new_div >> s) - (div >> s)
+        };
+        let tac = self.io_registers[IO_TAC as usize];
+        if tac & 4 != 0 {
+            let edges = falling_edges(TAC_TRIGGER_BITS[(tac & 3) as usize] as u32);
+            self.io_registers[IO_TIMA as usize] =
+                self.io_registers[IO_TIMA as usize].wrapping_add(edges as u8);
+        }
+        if self.serial_mask != 0 && falling_edges(self.serial_mask as u32) & 1 != 0 {
+            self.serial_master_clock ^= true;
+        }
+        self.div_counter = new_div as u16;
+
+        // APU time: quiet_budget was capped below apu_due, so apu_run never fires.
+        let shift = (!self.cgb_double_speed) as u32;
+        self.apu.apu_cycles = self.apu.apu_cycles.wrapping_add((steps << shift) as u16);
+        self.apu_output.sample_cycles = self
+            .apu_output
+            .sample_cycles
+            .wrapping_add(((self.apu_output.sample_rate << shift) << 1) * steps);
+        self.apu.pcm_mask = [0xFF, 0xFF];
+
+        self.dma_cycles = last_dma_cycles as u16;
+        if self.io_registers[IO_LCDC as usize] & LCDC_ENABLE != 0 {
+            self.double_speed_alignment = self.double_speed_alignment.wrapping_add(total as u8);
+        }
+        self.cycles_since_last_sync = self.cycles_since_last_sync.wrapping_add(total as u64);
+        self.cycles_since_run = self.cycles_since_run.wrapping_add(total);
+        self.rumble_on_cycles =
+            self.rumble_on_cycles.wrapping_add((self.rumble_strength & 3) as u32 * calls);
+        self.rumble_off_cycles =
+            self.rumble_off_cycles.wrapping_add(((self.rumble_strength & 3) ^ 3) as u32 * calls);
+        self.display_run(total, false);
+        self.ir_run(total);
+        self.rtc_run(total);
     }
 }
 
@@ -1956,5 +2299,124 @@ mod wait_tests {
             assert_eq!(gb.wait_pass.found.0, 0);
         }
         EXACT_WAIT.set(false);
+    }
+}
+
+#[cfg(test)]
+mod active_batch_tests {
+    use super::halt_tests::{Setup, console_with, rom_with, state};
+    use super::*;
+    use crate::model::Model;
+
+    /// Runs an active program mixing WRAM/HRAM/ROM arithmetic, 8-cycle branches,
+    /// stack pushes/pops, open-bus decay, and periodic I/O reads, comparing
+    /// exact M-cycle stepping (`EXACT_ACTIVE = true`) against active batching.
+    fn check_active_batch(setup: &Setup, frames: u32) {
+        let rom = rom_with(setup, |code| {
+            // Initialize HL = $C100, B = 0.
+            code.extend_from_slice(&[0x21, 0x00, 0xC1, 0x06, 0x00]);
+            let top = 0x150 + code.len() as u16;
+            // Pure WRAM/HRAM/ROM work + 8-cycle calls/branches/pushes:
+            code.extend_from_slice(&[
+                0xC5, // push bc (16T = 4+4+4+4)
+                0x04, // inc b
+                0x78, // ld a, b
+                0x77, // ld [hl], a
+                0xE0, 0x90, // ldh [$90], a
+                0xF0, 0x90, // ldh a, [$90]
+                0x86, // add a, [hl]
+                0x23, // inc hl (8T)
+                0x7C, // ld a, h
+                0xFE, 0xDF, // cp $DF
+                0x20, 0x02, // jr nz, +2 (12T taken, 8T not taken)
+                0x26, 0xC1, // ld h, $C1
+                0xC1, // pop bc
+                0x04, // inc b
+                0x78, // ld a, b
+                0xE6, 0x1F, // and $1F
+                0x20, 0x02, // jr nz, +2
+                0xF0, 0x44, // ldh a, [LY] (forces periodic flush)
+            ]);
+            code.extend_from_slice(&[0xC3, top as u8, (top >> 8) as u8]); // jp top
+        });
+
+        EXACT_ACTIVE.set(true);
+        let mut exact = console_with(setup, &rom);
+        let mut exact_samples = Vec::new();
+        for _ in 0..frames {
+            exact.run_frame();
+            exact_samples.extend_from_slice(&exact.apu_output.samples);
+            exact.apu_output.samples.clear();
+        }
+        let exact_state = state(&exact);
+        EXACT_ACTIVE.set(false);
+
+        let mut batched = console_with(setup, &rom);
+        let mut batched_samples = Vec::new();
+        for _ in 0..frames {
+            batched.run_frame();
+            batched_samples.extend_from_slice(&batched.apu_output.samples);
+            batched.apu_output.samples.clear();
+        }
+        let batched_state = state(&batched);
+
+        assert_eq!(batched_state, exact_state, "console state diverged");
+        assert_eq!(batched.screen, exact.screen, "screen diverged");
+        assert_eq!(batched.ram, exact.ram, "wram diverged");
+        assert_eq!(batched_samples, exact_samples, "audio samples diverged");
+    }
+
+    #[test]
+    fn active_batch_matches_exact_on_dmg_cgb_double_speed_mode3_and_joypad_ie() {
+        let setups = [
+            // DMG with timer + serial + sound
+            Setup {
+                model: Model::DmgB,
+                cartridge: 0,
+                double_speed: false,
+                tac: 5,
+                tma: 0x80,
+                stat: 0x40,
+                lyc: 72,
+                sc: 0x81,
+                ie: 0x0F,
+                ime: true,
+                sound: true,
+                early_ticks: false,
+            },
+            // CGB single speed with joypad IE (0x10) + HBlank STAT IRQ (dot-by-dot mode 3)
+            Setup {
+                model: Model::CgbE,
+                cartridge: 0x10,
+                double_speed: false,
+                tac: 6,
+                tma: 0x40,
+                stat: 0x08,
+                lyc: 0,
+                sc: 0,
+                ie: 0x17,
+                ime: true,
+                sound: true,
+                early_ticks: false,
+            },
+            // CGB double speed with HBlank STAT IRQ (dot-by-dot mode 3) + fast serial + joypad IE
+            Setup {
+                model: Model::CgbE,
+                cartridge: 0,
+                double_speed: true,
+                tac: 7,
+                tma: 0xC0,
+                stat: 0x08,
+                lyc: 40,
+                sc: 0x83,
+                ie: 0x1F,
+                ime: true,
+                sound: true,
+                early_ticks: false,
+            },
+        ];
+        for setup in &setups {
+            check_active_batch(setup, 6);
+        }
     }
 }

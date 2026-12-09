@@ -821,6 +821,9 @@ gb_struct! {
             /// Not in SameBoy: the CPU's last pass of a loop, for passing a loop
             /// that waits at once (timing.rs).
             wait_pass: crate::timing::WaitPass = crate::timing::WaitPass::NEW,
+            /// Not in SameBoy: deferred 4-cycle M-cycles during active CPU quiet
+            /// stretches (timing.rs).
+            active_batch: crate::timing::ActiveBatch = crate::timing::ActiveBatch::NEW,
 
             // Statics of SameBoy's C files, which are per console here.
             /// `seed` in random.c.
@@ -1312,12 +1315,32 @@ impl Gb {
     /// that it does not wait; the core never waits.
     pub(crate) fn run_frame(&mut self) -> u64 {
         self.cycles_since_last_sync = 0;
+        self.active_batch.enabled = true;
+        self.refill_active_quiet_budget();
         loop {
-            self.run();
+            self.vblank_just_occured = false;
+            self.cycles_since_run = 0;
+            self.cpu_run_burst();
             if self.vblank_just_occured {
+                self.invalidate_or_flush_quiet();
+                self.step_clock += u64::from(self.cycles_since_run);
+                self.update_faux_analog();
+                if self.io_registers[IO_IF as usize] & 0x10 == 0
+                    && (self.io_registers[IO_JOYP as usize] & 0x30) != 0x30
+                {
+                    self.joyp_accessed = true;
+                }
                 break;
             }
+            self.step_clock += u64::from(self.cycles_since_run);
+            if self.io_registers[IO_IF as usize] & 0x10 == 0
+                && (self.io_registers[IO_JOYP as usize] & 0x30) != 0x30
+            {
+                self.joyp_accessed = true;
+            }
         }
+        self.active_batch.enabled = false;
+        self.active_batch.quiet_budget = 0;
         /* The state and the samples of the frame are seen now. */
         self.apu_catch_up_wave();
         /* / 2 because we use 8MHz units */
@@ -1601,6 +1624,7 @@ impl Gb {
         // states).
         // Not in SameBoy: no pass of a loop has been seen.
         self.wait_pass = crate::timing::WaitPass::NEW;
+        self.active_batch = crate::timing::ActiveBatch::NEW;
         // Not in SameBoy: the clock of developer tools starts again at power on.
         self.step_clock = 0;
 
