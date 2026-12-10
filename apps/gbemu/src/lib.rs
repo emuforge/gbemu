@@ -65,6 +65,7 @@ static SETTINGS: [Setting; 4] = [
         at_reset: true,
         on_controls: false,
         excludes: "",
+        per_game: false,
     },
     Setting {
         name: "shades",
@@ -74,6 +75,7 @@ static SETTINGS: [Setting; 4] = [
         at_reset: false,
         on_controls: false,
         excludes: "",
+        per_game: false,
     },
     Setting {
         name: "colour_correction",
@@ -91,6 +93,7 @@ static SETTINGS: [Setting; 4] = [
         at_reset: false,
         on_controls: false,
         excludes: "",
+        per_game: false,
     },
     Setting {
         name: "monochrome_colours",
@@ -100,6 +103,7 @@ static SETTINGS: [Setting; 4] = [
         at_reset: false,
         on_controls: false,
         excludes: "",
+        per_game: false,
     },
 ];
 
@@ -152,7 +156,7 @@ pub static EMULATOR: Emulator = Emulator {
     name: "gbemu",
     version: env!("CARGO_PKG_VERSION"),
     commit: option_env!("EMUFORGE_BUILD_COMMIT"),
-    files: &["gb", "gbc", "sgb", "zip"],
+    files: &["gb", "gbc", "sgb"],
     buttons: &BUTTONS,
     // A handheld: its picture is in the shape of its own screen at first, not 4:3.
     own_screen: true,
