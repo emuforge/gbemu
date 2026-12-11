@@ -192,6 +192,28 @@ impl DmgPalette {
     }
 }
 
+/// High-pass audio filter mode matching Game Boy hardware DAC coupling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HighpassFilter {
+    /// Do not apply any high-pass filter (keep DC offset).
+    #[default]
+    Off,
+    /// Apply a high-pass filter matching hardware DAC behavior.
+    Accurate,
+    /// Remove DC offset without altering the active waveform.
+    RemoveDcOffset,
+}
+
+impl HighpassFilter {
+    const fn internal(self) -> apu::HighpassMode {
+        match self {
+            HighpassFilter::Off => apu::HighpassMode::Off,
+            HighpassFilter::Accurate => apu::HighpassMode::Accurate,
+            HighpassFilter::RemoveDcOffset => apu::HighpassMode::RemoveDcOffset,
+        }
+    }
+}
+
 /// The console's memories, for [`GameBoy::copy_memory`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Memory {
@@ -401,6 +423,40 @@ impl GameBoy {
     /// Sets the shades of the monochrome models' screen.
     pub fn set_dmg_palette(&mut self, palette: DmgPalette) {
         self.gb.set_palette(Some(palette.internal()));
+    }
+
+    /// Sets the audio high-pass filter mode.
+    pub fn set_highpass_filter(&mut self, mode: HighpassFilter) {
+        self.gb.set_highpass_filter_mode(mode.internal());
+    }
+
+    /// Advances a cartridge's real-time clock (MBC3, HuC-3, or TPP1) to `unix_secs`
+    /// when `unix_secs` is ahead of the clock's last recorded second.
+    ///
+    /// If the clock has not yet been initialized from a battery save (still at the
+    /// default epoch), anchors its timestamp to `unix_secs` without fast-forwarding
+    /// decades of empty days.
+    pub fn sync_rtc_to_unix_time(&mut self, unix_secs: u64) {
+        let has_rtc =
+            self.gb.cartridge_type.has_rtc || self.gb.cartridge_type.mbc_type == mbc::MbcType::Huc3;
+        if !has_rtc || unix_secs <= self.gb.last_rtc_second {
+            return;
+        }
+        if self.gb.last_rtc_second == gb::RTC_EPOCH {
+            self.gb.last_rtc_second = unix_secs;
+            return;
+        }
+        let delta = unix_secs - self.gb.last_rtc_second;
+        if delta < 100 * 365 * 86_400 {
+            self.gb.rtc_set_time(unix_secs);
+        }
+    }
+
+    /// Live mutable view of the console's contiguous work RAM (8 KiB on DMG/MGB,
+    /// 32 KiB on CGB/AGB).
+    pub fn work_ram_mut(&mut self) -> &mut [u8] {
+        let size = (self.gb.ram_size as usize).min(self.gb.ram.len());
+        &mut self.gb.ram[..size]
     }
 
     /// The size of the cartridge's battery save, in bytes, or 0 if it keeps

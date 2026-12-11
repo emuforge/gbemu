@@ -17,5 +17,5 @@ name = "gbemu_wasm"
 crate-type = ["cdylib"]
 
 [dependencies]
-gbemu = { path = "../gbemu", default-features = false }
-forge-wasm = { git = "https://github.com/emuforge/forge", rev = "529420554e3878df9f7e3786d7948060efa1bc40" }
+gbemu = { path = "../gbemu", default-features = false, features = ["lcd", "palettes", "rumble_plus", "audio_interference"] }
+forge-wasm = { git = "https://github.com/emuforge/forge", rev = "aa763e82de217eb328910a21fc2ad2e3eea65808" }
