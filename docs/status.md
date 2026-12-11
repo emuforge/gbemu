@@ -35,7 +35,8 @@ rewind, fast forward, screenshots and button mapping are forge's
   the console offers by buttons held at power on ([the player's choice](hw/boot.md#the-players-choice)).
 
 Battery saves are written when the game has written to its RAM. `apps/gbemu-libretro` is the libretro
-core, one line over the app's core with forge's adapter, and each release publishes it for Linux.
+core, one line over the app's core with forge's adapter, and each release publishes it for Linux,
+Android, macOS and Windows x86-64.
 `apps/gbemu-lab` is the lab, with one list of Game Boy and Game Boy Color games
 ([Development](development.md#the-lab)).
 
@@ -59,7 +60,7 @@ and what is missing here. Take a row out when a test shows that it is kept.
 
 | | Missing |
 |---|---|
-| 1, 2 | the C API is not built for gbemu. `--core` and the libretro core are forge's, and have not been tried in a front end with gbemu. The libretro core is published for Linux only |
+| 1, 2 | the C API is not built for gbemu. `--core` and the libretro core are forge's, and have not been tried in a front end with gbemu |
 | 4 | button mapping is forge-app's, and has not been tried with a gamepad by a person |
 | 7 | determinism is by design (no clock, no host's random numbers, `libm` for floating point), and the lab's `steady` runs whole games twice from power on and from a savestate, and compares them. It has not been run over the whole library |
 | 8 | no speed standard yet, and the app is not measured in use |
