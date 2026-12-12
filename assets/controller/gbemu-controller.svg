@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 260" aria-label="Game Boy Handheld">
+  <defs>
+    <linearGradient id="gbShell" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="gbLcd" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#556B45"/>
+      <stop offset="100%" stop-color="#3E5132"/>
+    </linearGradient>
+  </defs>
+  <!-- Handheld shell with iconic rounded bottom-right corner -->
+  <path d="M130 10 H270 A12 12 0 0 1 282 22 V216 A34 34 0 0 1 248 250 H130 A12 12 0 0 1 118 238 V22 A12 12 0 0 1 130 10 Z" fill="url(#gbShell)" stroke="#94A3B8" stroke-width="2.2"/>
+  <!-- Top decorative casing seam -->
+  <line x1="120" y1="21" x2="280" y2="21" stroke="#475569" stroke-width="1.2"/>
+  <line x1="138" y1="10" x2="138" y2="21" stroke="#475569" stroke-width="1.2"/>
+  <line x1="262" y1="10" x2="262" y2="21" stroke="#475569" stroke-width="1.2"/>
+  <!-- Dark screen bezel with curved bottom-right corner -->
+  <path d="M140 27 H260 A8 8 0 0 1 268 35 V106 A18 18 0 0 1 250 124 H140 A8 8 0 0 1 132 116 V35 A8 8 0 0 1 140 27 Z" fill="#111827" stroke="#64748B" stroke-width="1.6"/>
+  <!-- Brand-free dual accent bezel stripes -->
+  <line x1="142" y1="33" x2="258" y2="33" stroke="#9D174D" stroke-width="1.4" opacity="0.8"/>
+  <line x1="142" y1="36.5" x2="258" y2="36.5" stroke="#4338CA" stroke-width="1.4" opacity="0.8"/>
+  <!-- Power indicator LED -->
+  <circle cx="143" cy="68" r="3" fill="#EF4444" stroke="#FCA5A5" stroke-width="0.9"/>
+  <!-- 10:9 LCD display area -->
+  <rect x="154" y="42" width="96" height="74" rx="2" fill="url(#gbLcd)" stroke="#64748B" stroke-width="1.4"/>
+  <!-- D-pad dish and cross -->
+  <circle cx="158" cy="168" r="25" fill="#172030" stroke="#475569" stroke-width="1.4"/>
+  <path d="M151 144 H165 V161 H182 V175 H165 V192 H151 V175 H134 V161 H151 Z" fill="#1E293B" stroke="#CBD5E1" stroke-width="1.5"/>
+  <circle cx="158" cy="168" r="4.5" fill="#0F172A" stroke="#64748B" stroke-width="1.1"/>
+  <!-- Recessed pill surround for angled B and A face buttons -->
+  <rect x="200" y="154" width="64" height="32" rx="16" transform="rotate(-26.5 232 170)" fill="#172030" stroke="#475569" stroke-width="1.4"/>
+  <!-- B and A face buttons -->
+  <circle cx="216" cy="178" r="11.5" fill="#9D174D" stroke="#F472B6" stroke-width="1.6"/>
+  <circle cx="248" cy="162" r="11.5" fill="#9D174D" stroke="#F472B6" stroke-width="1.6"/>
+  <!-- Angled Select and Start pills -->
+  <rect x="169" y="218" width="22" height="8" rx="4" transform="rotate(-26 180 222)" fill="#475569" stroke="#CBD5E1" stroke-width="1.4"/>
+  <rect x="203" y="218" width="22" height="8" rx="4" transform="rotate(-26 214 222)" fill="#475569" stroke="#CBD5E1" stroke-width="1.4"/>
+  <!-- Diagonal speaker grille slots -->
+  <line x1="244" y1="226" x2="253" y2="213" stroke="#64748B" stroke-width="2" stroke-linecap="round"/>
+  <line x1="251" y1="230" x2="260" y2="217" stroke="#64748B" stroke-width="2" stroke-linecap="round"/>
+  <line x1="258" y1="234" x2="267" y2="221" stroke="#64748B" stroke-width="2" stroke-linecap="round"/>
+</svg>

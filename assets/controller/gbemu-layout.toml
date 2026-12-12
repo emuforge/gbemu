@@ -1,0 +1,87 @@
+version = 1
+emulator = "gbemu"
+viewbox = [400, 260]
+
+[[control]]
+id = "up"
+label = "Up"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.395
+y = 0.585
+r = 0.026
+analog = false
+
+[[control]]
+id = "down"
+label = "Down"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.395
+y = 0.708
+r = 0.026
+analog = false
+
+[[control]]
+id = "left"
+label = "Left"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.355
+y = 0.646
+r = 0.026
+analog = false
+
+[[control]]
+id = "right"
+label = "Right"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.435
+y = 0.646
+r = 0.026
+analog = false
+
+[[control]]
+id = "select"
+label = "Select"
+group = "center"
+shape = "pill"
+x = 0.450
+y = 0.854
+r = 0.028
+w = 0.060
+h = 0.042
+analog = false
+
+[[control]]
+id = "start"
+label = "Start"
+group = "center"
+shape = "pill"
+x = 0.535
+y = 0.854
+r = 0.028
+w = 0.060
+h = 0.042
+analog = false
+
+[[control]]
+id = "b"
+label = "B"
+group = "face"
+shape = "circle"
+x = 0.540
+y = 0.685
+r = 0.030
+analog = false
+
+[[control]]
+id = "a"
+label = "A"
+group = "face"
+shape = "circle"
+x = 0.620
+y = 0.623
+r = 0.030
+analog = false
