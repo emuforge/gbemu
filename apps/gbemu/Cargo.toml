@@ -23,6 +23,6 @@ rumble_plus = []
 audio_interference = []
 
 [dependencies]
-forge-app = { git = "https://github.com/emuforge/forge", rev = "110799e6e9c6a8b05a1ca07a2208221e03e758e3" }
-forge-extra-lcd = { git = "https://github.com/emuforge/forge", rev = "110799e6e9c6a8b05a1ca07a2208221e03e758e3", optional = true }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "553a376549544f9180f0247fca648b7d3852c354" }
+forge-extra-lcd = { git = "https://github.com/emuforge/forge", rev = "553a376549544f9180f0247fca648b7d3852c354", optional = true }
 gbemu-core = { path = "../../crates/gbemu-core" }
