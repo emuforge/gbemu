@@ -167,12 +167,25 @@ Its commands are forge's: `sweep`, `summary`, `vouch`, `pack`, `identify`, `note
   for a game whose header says that it is made for it, the Game Boy for the others.
 - **Start is the console's own Start button,** which the lab's buttons press.
 
-## The libretro core and packages
+## The libretro, `forge-c`, and WebAssembly cores
 
-`apps/gbemu-libretro` is one line over the app's core, with forge's `forge-libretro`. A release
-publishes it by itself as `gbemu-<build>-x86_64-linux-libretro.zip`, beside the packages. The Linux
-packages are made by forge's `release/`, from `packaging/linux/`; the Android app's icon is in
-`packaging/android/`.
+`apps/gbemu-libretro` dual-exports both the libretro API (`retro_*`) via `forge-libretro` and the
+emuforge C API (`emuforge_*` v0.2) via `forge-c`, with embedded icon, controller layout/SVG assets,
+and ROM header identification:
+
+```sh
+cargo build --release -p gbemu -p gbemu-libretro
+target/release/gbemu --install-libretro DIR
+```
+
+`apps/gbemu-wasm` builds the zero-import WebAssembly core for `wasm32-unknown-unknown`:
+
+```sh
+cargo build --release --target wasm32-unknown-unknown -p gbemu-wasm
+```
+
+For full multi-platform release packaging (Linux x86-64/arm64 glibc and musl, universal macOS,
+iOS arm64, Windows x86-64, Android arm64, and WebAssembly), see [Releasing](releasing.md).
 
 ## Comparing with the base
 
@@ -200,6 +213,8 @@ kind of cartridge and both kinds of console, and runs a frame of each that is ta
 ## This documentation
 
 It is the Markdown in `docs/`, and emuforge.org makes the pages. The harness says
-[how it is written](https://github.com/emuforge/harness/blob/main/guides/documentation.md). A change to
-how the parts run or talk changes [Architecture](architecture.md) and the page in `hw/` in the same
-piece of work.
+[how it is written](https://github.com/emuforge/harness/blob/main/guides/documentation.md), and
+`forge-docs check .` (part of `tools/check.sh`) checks it. Release notes live in
+[Releases](releases.md) and are updated on `main` before tagging a stable release
+([Releasing](releasing.md)). A change to how the parts run or talk changes
+[Architecture](architecture.md) and the page in `hw/` in the same piece of work.

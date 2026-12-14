@@ -16,11 +16,12 @@ the same to the bit ([Performance](performance.md)).
 
 | Part | What it is |
 |---|---|
-| `crates/gbemu-core` | the console: the Game Boy, the Pocket and the Color. It has no window, sound device, gamepad, clock or files, and no `unsafe` |
-| `apps/gbemu` | what the Game Boy is, for [forge](https://github.com/emuforge/forge)'s standalone app (`forge-app`): its buttons, its settings and how a game is loaded. The window, menu, sound device and gamepads are forge's |
+| `crates/gbemu-core` | the console: Game Boy, Pocket, Color, Advance, and Game Boy Player. It has no window, sound device, gamepad, host clock, or files, and `#![forbid(unsafe_code)]` |
+| `apps/gbemu` | what the Game Boy is, for [forge](https://github.com/emuforge/forge)'s standalone app (`forge-app`), plus default-built optional extras (`palettes`, `lcd`, `audio_interference`, `rumble_plus`). Standalone, `--control`, `--core`, and `CORE` |
+| `apps/gbemu-libretro` | the loadable native core: dual-exports libretro (`retro_*`) via `forge-libretro` and the emuforge C API (`emuforge_*` v0.2) via `forge-c`, with embedded icon, controller layout/SVG assets, and ROM header identification |
+| `apps/gbemu-wasm` | the WebAssembly core: zero-import `forge-wasm` adapter over `gbemu::CORE` |
 | `apps/gbemu-dev` | runs the core without a window, for developers ([Development](development.md)) |
-| `apps/gbemu-lab` | the compatibility lab, which runs games without a window |
-| `apps/gbemu-libretro` | gbemu as a libretro core: one line, which gives forge's adapter the app's core |
+| `apps/gbemu-lab` | the compatibility lab, on forge's `forge-sweep` |
 
 A front end makes a `GameBoy` for a model, with a boot program (gbemu's own, from
 `boot::for_model`) and a seed, loads the game's bytes with `load_rom`, and then calls `run_frame`
@@ -41,7 +42,8 @@ Inside `gbemu-core`:
 | `apu.rs` | [the sound](hw/apu.md) |
 | `mbc.rs`, `camera.rs`, `rumble.rs` | [cartridges](hw/cartridges.md): the header, the mappers, the Pocket Camera and rumble |
 | `joypad.rs` | [the buttons](hw/joypad.md) |
-| `boot.rs`, `boot/` | [our own boot programs](hw/boot.md) |
+| `boot.rs`, `boot/`, `choices.rs`, `compatibility.rs` | [our own boot programs](hw/boot.md) and the Color's monochrome palettes |
+| `state.rs`, `snapshot.rs` | 14-section versioned `forge-state` savestates and validation ([Savestates](savestates.md)) |
 | `model.rs`, `random.rs` | the models, and the console's random numbers |
 
 ## Clocks
@@ -179,4 +181,5 @@ see a part makes it catch up first.
   48,000 a second.
 - **Battery saves** are bytes: the cartridge's RAM, and after it the clock, in the layout that
   SameBoy and other emulators read ([cartridges](hw/cartridges.md#battery-saves)).
-- **Savestates** use forge's `forge-state`, as in every emuforge core.
+- **Savestates** use forge's `forge-state` across 14 versioned, range-checked sections ending with
+  an FNV-1a `SUM ` section ([Savestates](savestates.md)).

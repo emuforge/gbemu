@@ -15,8 +15,13 @@ how it is tested with
 [cores and front ends](https://github.com/emuforge/harness/blob/main/guides/frontends.md)
 work together. They all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
 
-- `docs/status.md` says what works, `docs/features.md` which features there are,
-  and `ROADMAP.md` what comes next. Keep them true.
+- Keep `docs/` in sync with the code in the same piece of work (`docs/overview.md`, `docs/using.md`,
+  `docs/status.md`, `docs/features.md`, `docs/development.md`, `docs/releasing.md`,
+  `docs/releases.md`, `docs/architecture.md`, `docs/savestates.md`, `docs/performance.md`,
+  `docs/how-it-was-made.md`, and `docs/hw/*.md`), along with `ROADMAP.md`. Always update
+  `docs/releases.md` on `main` before tagging a stable release. Never put per-game compatibility
+  counts or test outcomes in `docs/`, never use raw HTML or em dashes (U+2014), and verify with
+  `forge-docs check .`.
 - `ATTRIBUTION.md` names what this derives from. Nothing is ported before its
   license was checked and it is there. The base is source code and a test, and
   its project is not contacted.
