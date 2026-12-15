@@ -31,6 +31,10 @@ what a game does can make it earlier, and then it is found again.
 | **A settled DAC is not stepped** | A DAC that is fully charged and on, or fully discharged and off, stays so: SameBoy's step always overshoots and is clamped back to the same value |
 | **Active CPU quiet stretches defer peripheral ticks.** Inside `run_frame`, consecutive 4n-cycle M-cycles touching only ROM, work RAM and high RAM accumulate until the quiet bound (including dot-by-dot mode 3 before the line can finish, and joypad-IE sync before `LCDC_PERIOD / 3`) or any peripheral access, and are then applied in one batch | Every deferred M-cycle stays before any interrupt, APU render, timer overflow or PPU mode change. Open-bus decay is tracked to the last `Bus::Main` step and applied on flush; any I/O, VRAM, OAM, MBC or conflict access flushes first, with an adaptive cooldown so tight I/O-polling loops do not thrash budget refills |
 | **Direct opcode dispatch and inline ROM/WRAM/HRAM paths.** `cpu_run_burst` loops over quiet instructions using a `match` jump table and inline fast paths for plain ROM, work RAM, high RAM, `timers_run`, and steady-state IR sensing, splitting slow peripheral/conflict handlers out of line | Every fast path checks the exact guards under which the full path only indexes ROM, RAM or HRAM, or leaves IR counts clamped at 0 or `IR_WARMUP_MAX` with no input |
+| **Specialized clean dot-by-dot mode 3 loop.** Inside `display_run_full`, lines forced dot-by-dot (such as mid-mode-3 `STAT`/`LY` polling) hoist the scanline screen slice, `LCDC`/`SCX`/`SCY`/palette registers, DMG palette lookup tables, and `next_obj_x` when DMA, HDMA, blocking, window triggers, and glitches are inactive | Every guard checks the exact conditions under which `vram_read`, `dma_sync`, `update_wx_glitch`, and window checks cannot fire; all fetcher, FIFO, and glitch-tracking fields update identically to the full state machine |
+| **Contiguous ring-buffer slices in `band_limited_update` and integer settled-DAC mixing.** The 64-tap band-limited step update splits at the ring wrap into at most two contiguous slices for auto-vectorization, and `Gb::render` keeps `multiplier: u32` on the settled-DAC fast path | Splitting `[start..start + first]` and `[..rest]` visits the exact same ring slots in order (`64 <= 128`); integer `CH_STEP`/`0` produces the exact same `u32`/`u8` multipliers as floating-point `1.0`/`0.0` |
+| **Division-free quiet halt and wait APU stepping.** `advance_halted_quietly` and `advance_waiting_quietly` use bit-shifts for power-of-two `apu_cycles`, guard sample-rate division behind `rem <= cap * sample_cycles` with a cached quotient, and track `pass_base` incrementally | Every shift and running bound produces the exact same `due` and call-end tick as `.div_ceil()` and `(tick - 1) / pass_steps` |
+| **Zero-copy app audio when `audio_hum` is off.** `ApuOutput::samples` stores `[i16; 2]` pairs exposed directly as `&[i16]` via `GameBoy::samples_pcm()`, so `apps/gbemu` returns the core's buffer directly unless `audio_hum` is enabled | Identical interleaved `[left, right]` PCM samples with no per-frame copy when the optional hum filter extra is disabled |
 
 ## How it is known to be the same
 
@@ -68,6 +72,34 @@ computer, the port before the shortcuts against now (`builds.py times`):
 
 Over the ten games, a frame takes 0.40 of the time it took: the geometric mean of the ten ratios,
 which go from 0.29 to 0.64. The ten frames' times together take 0.42 of theirs.
+
+### Incremental pass: mode 3 dot loop, band-limited slices, and quiet-loop divisions
+
+Core time per frame (CPU time, 3,600 frames of `--random` input per game, pinned to one CPU on an
+AMD Ryzen 9 5950X, 3 alternating rounds with `--quiet`, self-check noise floor 1.001x), comparing
+commit `e60a09d` against `6b81b30` (`builds.py times`). All 14 titles passed 2,400-frame
+`builds.py compare --headless` and `builds.py reload` with 0 differences:
+
+| Game | Before | After | Speedup |
+|---|---:|---:|---:|
+| Tetris (DMG) | 182.6 µs | 173.2 µs | 1.054x |
+| Super Mario Land 2 (DMG) | 193.1 µs | 182.6 µs | 1.058x |
+| Link's Awakening (DMG) | 192.8 µs | 186.4 µs | 1.035x |
+| Kirby's Dream Land (DMG) | 204.0 µs | 192.7 µs | 1.059x |
+| Pokémon Red (DMG) | 194.4 µs | 182.7 µs | 1.064x |
+| Metroid II (DMG) | 212.2 µs | 202.9 µs | 1.046x |
+| Donkey Kong (DMG) | 210.9 µs | 203.3 µs | 1.037x |
+| Wario Land 3 (GBC) | 203.3 µs | 193.3 µs | 1.052x |
+| Shantae (GBC) | 192.2 µs | 182.2 µs | 1.055x |
+| Zelda: Oracle of Ages (GBC) | 768.9 µs | 754.4 µs | 1.019x |
+| Pokémon Crystal (GBC) | 204.4 µs | 197.7 µs | 1.034x |
+| Metal Gear Solid (GBC) | 184.4 µs | 174.4 µs | 1.057x |
+| Mario Tennis (GBC) | 201.1 µs | 194.4 µs | 1.034x |
+| Super Mario Bros. Deluxe (GBC) | 194.4 µs | 186.5 µs | 1.042x |
+
+Across all 14 DMG and GBC titles, frame time dropped by **4.40%** geometric mean (**1.046x**
+speedup, range **1.019x** to **1.064x**, median **1.049x**; `-5.19%` user instructions via
+`perf stat`), with zero regressions.
 
 ## What was tried and is not here
 
