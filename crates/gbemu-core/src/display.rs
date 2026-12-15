@@ -2584,6 +2584,303 @@ impl Gb {
                 }
                 113 => {
                     if shortcuts() {
+                        let lcdc = self.io_registers[IO_LCDC as usize];
+                        let is_cgb = self.is_cgb();
+                        let win_en = (lcdc & LCDC_WIN_ENABLE) != 0;
+                        let can_fast_mode3 = !self.is_dma_active()
+                            && !(self.dma_current_dest <= 0xA0 && self.dma_current_dest > 0)
+                            && !self.hdma_in_progress
+                            && !self.vram_ppu_blocked
+                            && !self.cgb_palettes_ppu_blocked
+                            && !self.tile_sel_glitch
+                            && !self.cgb_wx_glitch
+                            && !self.wx_166_interrupt_glitch
+                            && !self.disable_rendering
+                            && !self.background_disabled
+                            && !self.objects_disabled
+                            && !self.insert_bg_pixel
+                            && !self.window_is_being_fetched
+                            && !self.wx_triggered
+                            && (!self.wy_triggered || !win_en)
+                            && (!self.wy_triggered
+                                || is_cgb
+                                || self.disable_window_pixel_insertion_glitch)
+                            && (self.current_line as u32) < LINES
+                            && ((self.position_in_line < 160
+                                && self.lcd_x == self.position_in_line)
+                                || (self.position_in_line >= 160 && self.lcd_x == 0));
+
+                        if can_fast_mode3 {
+                            // Specialized dot-by-dot Mode 3 loop: all invariants (screen row slice,
+                            // LCDC/SCX/SCY/BGP/OBP registers, DMG palette LUTs, next object X) are
+                            // hoisted out of the per-dot loop. Identical state transitions and
+                            // pixels to arms 113 -> 21 -> 108 -> 109 -> 110.
+                            let cgb_mode = self.cgb_mode;
+                            let scx = self.io_registers[IO_SCX as usize];
+                            let scx_low7 = scx & 7;
+                            let scx_tile = scx >> 3;
+                            let bg_y =
+                                self.current_line.wrapping_add(self.io_registers[IO_SCY as usize]);
+                            let bg_map: u16 =
+                                if (lcdc & LCDC_BG_MAP) != 0 { 0x1C00 } else { 0x1800 };
+                            let bg_map_row: u16 = bg_map + (bg_y / 8) as u16 * 32;
+                            let tileset = (lcdc & LCDC_TILE_SEL) != 0;
+                            let obj_en = (lcdc & LCDC_OBJ_EN) != 0;
+                            let obj_check = obj_en || is_cgb;
+                            let bg_en = (lcdc & LCDC_BG_EN) != 0;
+                            let cache_fetcher_y = self.model > Model::CgbC;
+                            let bgp = self.io_registers[IO_BGP as usize];
+                            let obp0 = self.io_registers[IO_OBP0 as usize];
+                            let obp1 = self.io_registers[IO_OBP1 as usize];
+                            let dmg_bg_lut = [
+                                self.background_palettes_rgb[(bgp & 3) as usize],
+                                self.background_palettes_rgb[((bgp >> 2) & 3) as usize],
+                                self.background_palettes_rgb[((bgp >> 4) & 3) as usize],
+                                self.background_palettes_rgb[((bgp >> 6) & 3) as usize],
+                            ];
+                            let dmg_obj_lut = [
+                                [
+                                    self.object_palettes_rgb[(obp0 & 3) as usize],
+                                    self.object_palettes_rgb[((obp0 >> 2) & 3) as usize],
+                                    self.object_palettes_rgb[((obp0 >> 4) & 3) as usize],
+                                    self.object_palettes_rgb[((obp0 >> 6) & 3) as usize],
+                                ],
+                                [
+                                    self.object_palettes_rgb[4 + (obp1 & 3) as usize],
+                                    self.object_palettes_rgb[4 + ((obp1 >> 2) & 3) as usize],
+                                    self.object_palettes_rgb[4 + ((obp1 >> 4) & 3) as usize],
+                                    self.object_palettes_rgb[4 + ((obp1 >> 6) & 3) as usize],
+                                ],
+                            ];
+                            let row_base = self.current_line as usize * WIDTH as usize;
+                            let screen_row = &mut self.screen[row_base..row_base + WIDTH as usize];
+                            let bg_pal_rgb = &self.background_palettes_rgb;
+                            let obj_pal_rgb = &self.object_palettes_rgb;
+                            let vram = &self.vram;
+                            let mut next_obj_x = if self.n_visible_objs != 0 {
+                                self.objects_x[self.n_visible_objs as usize - 1]
+                            } else {
+                                0xFF
+                            };
+
+                            loop {
+                                self.object_fetch_aborted = false;
+                                self.during_object_fetch = false;
+
+                                // Inlined clean `render_pixel_if_possible`:
+                                if !(obj_check && next_obj_x == 0) && self.bg_fifo.size != 0 {
+                                    let fifo_item = fifo_pop(&mut self.bg_fifo);
+                                    let mut bg_priority = fifo_item.bg_priority;
+                                    let mut draw_oam = false;
+                                    let mut oam_fifo_item = FifoItem::default();
+                                    if self.oam_fifo.size != 0 {
+                                        oam_fifo_item = fifo_pop(&mut self.oam_fifo);
+                                        if oam_fifo_item.pixel != 0 && obj_en {
+                                            draw_oam = true;
+                                            bg_priority |= oam_fifo_item.bg_priority;
+                                        }
+                                    }
+
+                                    let pos = self.position_in_line;
+                                    if pos < 160 {
+                                        let mut bg_pixel =
+                                            if bg_en || cgb_mode { fifo_item.pixel } else { 0 };
+                                        if !bg_en && cgb_mode {
+                                            bg_priority = false;
+                                        }
+                                        if bg_pixel != 0 && bg_priority {
+                                            draw_oam = false;
+                                        }
+                                        let color = if draw_oam {
+                                            if cgb_mode {
+                                                obj_pal_rgb[(oam_fifo_item.palette * 4
+                                                    + oam_fifo_item.pixel)
+                                                    as usize]
+                                            } else {
+                                                let pal = usize::from(oam_fifo_item.palette != 0);
+                                                dmg_obj_lut[pal][oam_fifo_item.pixel as usize]
+                                            }
+                                        } else if cgb_mode {
+                                            bg_pal_rgb[(fifo_item.palette * 4 + bg_pixel) as usize]
+                                        } else if !is_cgb {
+                                            dmg_bg_lut[bg_pixel as usize]
+                                        } else {
+                                            bg_pixel = (bgp >> (bg_pixel << 1)) & 3;
+                                            bg_pal_rgb[(fifo_item.palette * 4 + bg_pixel) as usize]
+                                        };
+                                        screen_row[self.lcd_x as usize] = color;
+                                        self.position_in_line = pos + 1;
+                                        self.lcd_x = self.lcd_x.wrapping_add(1);
+                                    } else {
+                                        let mut drop_done = false;
+                                        if pos.wrapping_add(16) < 8 {
+                                            if pos == (-17i8) as u8 {
+                                                self.position_in_line = (-16i8) as u8;
+                                            } else if (pos & 7) == scx_low7 {
+                                                self.position_in_line = (-8i8) as u8;
+                                            } else if pos == (-9i8) as u8 {
+                                                self.position_in_line = (-16i8) as u8;
+                                                drop_done = true;
+                                            } else {
+                                                self.line_has_fractional_scrolling = true;
+                                            }
+                                        }
+                                        if !drop_done {
+                                            self.position_in_line =
+                                                self.position_in_line.wrapping_add(1);
+                                        }
+                                    }
+                                }
+
+                                // Inlined clean `advance_fetcher_state_machine`:
+                                match self.fetcher_state {
+                                    FETCHER_GET_TILE_T1 => {
+                                        let pos = self.position_in_line;
+                                        let x: u8 = if pos.wrapping_add(16) < 8 {
+                                            scx_tile
+                                        } else {
+                                            (((scx as u32 + pos as u32 + 8 - is_cgb as u32) >> 3)
+                                                & 0x1F)
+                                                as u8
+                                        };
+                                        if cache_fetcher_y {
+                                            self.fetcher_y = bg_y;
+                                        }
+                                        self.last_tile_index_address = bg_map_row + x as u16;
+                                        self.fetcher_state = FETCHER_GET_TILE_T2;
+                                    }
+                                    FETCHER_GET_TILE_T2 => {
+                                        let addr = self.last_tile_index_address;
+                                        self.current_tile = vram[addr as usize];
+                                        if is_cgb {
+                                            self.current_tile_attributes =
+                                                vram[addr.wrapping_add(0x2000) as usize];
+                                        }
+                                        self.fetcher_state = FETCHER_GET_TILE_DATA_LOWER_T1;
+                                    }
+                                    FETCHER_GET_TILE_DATA_LOWER_T1 => {
+                                        let y = if cache_fetcher_y { self.fetcher_y } else { bg_y };
+                                        self.last_tileset = tileset;
+                                        let mut tile_address = if tileset {
+                                            self.current_tile as u16 * 0x10
+                                        } else {
+                                            ((self.current_tile as i8 as i32) * 0x10 + 0x1000)
+                                                as u16
+                                        };
+                                        if self.current_tile_attributes & 8 != 0 {
+                                            tile_address += 0x2000;
+                                        }
+                                        let y_flip = if self.current_tile_attributes & 0x40 != 0 {
+                                            7u16
+                                        } else {
+                                            0
+                                        };
+                                        self.last_tile_data_address =
+                                            tile_address + (((y & 7) as u16 ^ y_flip) << 1);
+                                        self.fetcher_state = FETCHER_GET_TILE_DATA_LOWER_T2;
+                                    }
+                                    FETCHER_GET_TILE_DATA_LOWER_T2 => {
+                                        self.current_tile_data[0] =
+                                            vram[self.last_tile_data_address as usize];
+                                        self.fetcher_state = FETCHER_GET_TILE_DATA_HIGH_T1;
+                                    }
+                                    FETCHER_GET_TILE_DATA_HIGH_T1 => {
+                                        let y = if cache_fetcher_y { self.fetcher_y } else { bg_y };
+                                        self.last_tileset = tileset;
+                                        let mut tile_address = if tileset {
+                                            self.current_tile as u16 * 0x10
+                                        } else {
+                                            ((self.current_tile as i8 as i32) * 0x10 + 0x1000)
+                                                as u16
+                                        };
+                                        if self.current_tile_attributes & 8 != 0 {
+                                            tile_address += 0x2000;
+                                        }
+                                        let y_flip = if self.current_tile_attributes & 0x40 != 0 {
+                                            7u16
+                                        } else {
+                                            0
+                                        };
+                                        self.last_tile_data_address =
+                                            tile_address + (((y & 7) as u16 ^ y_flip) << 1) + 1;
+                                        self.fetcher_state = FETCHER_GET_TILE_DATA_HIGH_T2;
+                                    }
+                                    FETCHER_GET_TILE_DATA_HIGH_T2 => {
+                                        let b1 = vram[self.last_tile_data_address as usize];
+                                        self.current_tile_data[1] = b1;
+                                        self.data_for_sel_glitch = b1;
+                                        self.fetcher_state = FETCHER_PUSH;
+                                        if self.bg_fifo.size == 0 {
+                                            fifo_push_bg_row(
+                                                &mut self.bg_fifo,
+                                                self.current_tile_data[0],
+                                                b1,
+                                                self.current_tile_attributes & 7,
+                                                self.current_tile_attributes & 0x80 != 0,
+                                                self.current_tile_attributes & 0x20 != 0,
+                                            );
+                                            self.fetcher_state = FETCHER_GET_TILE_T1;
+                                        }
+                                    }
+                                    _ => {
+                                        self.fetcher_state = FETCHER_PUSH;
+                                        if self.bg_fifo.size == 0 {
+                                            fifo_push_bg_row(
+                                                &mut self.bg_fifo,
+                                                self.current_tile_data[0],
+                                                self.current_tile_data[1],
+                                                self.current_tile_attributes & 7,
+                                                self.current_tile_attributes & 0x80 != 0,
+                                                self.current_tile_attributes & 0x20 != 0,
+                                            );
+                                            self.fetcher_state = FETCHER_GET_TILE_T1;
+                                        }
+                                    }
+                                }
+
+                                if self.position_in_line == 160 {
+                                    label = 114;
+                                    break;
+                                }
+
+                                self.cycles_for_line = self.cycles_for_line.wrapping_add(1);
+                                // GB_SLEEP(gb, display, 21, 1)
+                                self.display_cycles = self.display_cycles.wrapping_sub(2);
+                                if self.display_cycles <= 0 {
+                                    self.display_state = 21;
+                                    return;
+                                }
+
+                                // 21 & 108: wx_166_interrupt_glitch is false and window cannot trigger
+                                self.wy_just_checked = false;
+
+                                // 109 & 110: skip passed objects and check if an object starts here
+                                let x_match = {
+                                    let r = self.position_in_line.wrapping_add(8);
+                                    if r > (-16i8) as u8 { 0 } else { r }
+                                };
+                                self.during_object_fetch = true;
+                                if next_obj_x <= x_match {
+                                    while self.n_visible_objs != 0
+                                        && self.objects_x[self.n_visible_objs as usize - 1]
+                                            < x_match
+                                    {
+                                        self.n_visible_objs -= 1;
+                                    }
+                                    next_obj_x = if self.n_visible_objs != 0 {
+                                        self.objects_x[self.n_visible_objs as usize - 1]
+                                    } else {
+                                        0xFF
+                                    };
+                                    if obj_check && next_obj_x == x_match {
+                                        label = 111;
+                                        break;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+
                         // Arms 113, 21, 108, 109 and 110 in one loop, for as long
                         // as they go from one to the next: the same statements in
                         // the same order. At the head of 108 when the window may
@@ -3711,5 +4008,49 @@ mod tests {
         assert!(drawn > 1000, "only {drawn} lines drawn at once");
         assert!(in_search > 1000, "only {in_search} checks in the OAM search");
         assert!(with_objects > 1000, "only {with_objects} checks with objects");
+    }
+
+    #[test]
+    fn dot_by_dot_mode3_fast_loop_matches_exact_code_on_dmg_and_cgb() {
+        for (seed, model) in [(11, Model::DmgB), (22, Model::CgbE), (33, Model::CgbC)] {
+            let mut gb = Gb::init(model);
+            gb.reset();
+            let mut rng = Lcg(seed);
+            let mut mode3_checks = 0u32;
+            for step in 0..8_000 {
+                if step % 400 == 0 {
+                    scramble(&mut gb, &mut rng);
+                    // Disable window half the time so the clean dot-by-dot Mode 3 fast path runs.
+                    if rng.next().is_multiple_of(2) {
+                        gb.io_registers[IO_LCDC as usize] &= !LCDC_WIN_ENABLE;
+                    }
+                    gb.objects_disabled = false;
+                    gb.background_disabled = false;
+                }
+                if gb.display_state == 3 || gb.display_state == 21 {
+                    mode3_checks += 1;
+                    let mut fast = gb.clone();
+                    let mut exact = gb.clone();
+                    // Force dot-by-dot mode 3 (like mid-line STAT/LY reads).
+                    for call in 0..6 {
+                        let cycles = 2 + (rng.next() % 40);
+                        fast.display_run_full(cycles, true);
+                        EXACT.with(|e| e.set(true));
+                        exact.display_run_full(cycles, true);
+                        EXACT.with(|e| e.set(false));
+                        let (mut a, mut b) = (String::new(), String::new());
+                        fast.write_saved_fields(&mut a);
+                        exact.write_saved_fields(&mut b);
+                        assert!(a == b, "{model:?} step {step} call {call}: saved state differs");
+                        assert!(
+                            fast.screen == exact.screen,
+                            "{model:?} step {step} call {call}: screen differs"
+                        );
+                    }
+                }
+                gb.display_run(2 + (rng.next() % 28), true);
+            }
+            assert!(mode3_checks > 200, "{model:?}: only {mode3_checks} mode 3 checks");
+        }
     }
 }
