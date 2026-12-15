@@ -890,27 +890,39 @@ impl Gb {
         // of advance_cycles. That returns at once until the tick at which its
         // condition holds, found here from its time; between ticks it does
         // nothing, as its cycles are 0 or what they were at the last check.
-        let apu_cycles = 1u32 << (!self.cgb_double_speed) as u32;
-        let sample_cycles = (self.apu_output.sample_rate << (!self.cgb_double_speed) as u32) << 1;
+        let apu_shift = (!self.cgb_double_speed) as u32;
+        let apu_cycles = 1u32 << apu_shift;
+        let sample_cycles = (self.apu_output.sample_rate << apu_shift) << 1;
         let clock_rate = self.get_clock_rate();
+        let mut cached_sample_q: Option<u32> = None;
         let mut ticks = steps;
         while ticks != 0 {
             let mut due = 1;
             if !self.apu_runs_every_call() {
                 let so_far = self.apu.apu_cycles as u32 + self.apu_output.cycles_since_render;
-                due = self
-                    .apu_output
-                    .max_cycles_per_sample
-                    .saturating_sub(so_far)
-                    .div_ceil(apu_cycles);
+                let rem_apu = self.apu_output.max_cycles_per_sample.saturating_sub(so_far);
+                due = ((rem_apu + apu_shift) >> apu_shift).max(1);
                 if sample_cycles != 0 {
-                    due = due.min(
-                        clock_rate
-                            .saturating_sub(self.apu_output.sample_cycles)
-                            .div_ceil(sample_cycles),
-                    );
+                    let rem = clock_rate.saturating_sub(self.apu_output.sample_cycles);
+                    let cap = due.min(ticks);
+                    if rem <= cap.saturating_mul(sample_cycles) {
+                        let due_s = if rem <= sample_cycles {
+                            1
+                        } else {
+                            let q =
+                                *cached_sample_q.get_or_insert_with(|| clock_rate / sample_cycles);
+                            let q_prod = q.saturating_mul(sample_cycles);
+                            if rem > q_prod {
+                                q + 1
+                            } else if rem > q_prod - sample_cycles {
+                                q
+                            } else {
+                                rem.div_ceil(sample_cycles)
+                            }
+                        };
+                        due = due.min(due_s).max(1);
+                    }
                 }
-                due = due.max(1);
             }
             let run = due <= ticks;
             let n = due.min(ticks);
@@ -1191,36 +1203,60 @@ impl Gb {
         // each call, the apu_run(false) of advance_cycles. That returns at once
         // until the first call that ends at or after the tick at which its
         // condition holds, found as in advance_halted_quietly.
-        let call_end_from = |tick: u32| {
-            // The first end of a call at or after `tick` (at least 1).
-            let pass = (tick - 1) / pass_steps;
-            let into = tick - pass * pass_steps;
-            pass * pass_steps + ends.iter().copied().find(|&end| end >= into).unwrap_or(pass_steps)
-        };
-        let apu_cycles = 1u32 << (!self.cgb_double_speed) as u32;
-        let sample_cycles = (self.apu_output.sample_rate << (!self.cgb_double_speed) as u32) << 1;
+        let apu_shift = (!self.cgb_double_speed) as u32;
+        let apu_cycles = 1u32 << apu_shift;
+        let sample_cycles = (self.apu_output.sample_rate << apu_shift) << 1;
         let clock_rate = self.get_clock_rate();
+        let mut cached_sample_q: Option<u32> = None;
+        let mut pass_base = 0u32;
         let mut done = 0;
         while done != steps {
             let mut due = 1;
+            let left = steps - done;
             if !self.apu_runs_every_call() {
                 let so_far = self.apu.apu_cycles as u32 + self.apu_output.cycles_since_render;
-                due = self
-                    .apu_output
-                    .max_cycles_per_sample
-                    .saturating_sub(so_far)
-                    .div_ceil(apu_cycles);
+                let rem_apu = self.apu_output.max_cycles_per_sample.saturating_sub(so_far);
+                due = ((rem_apu + apu_shift) >> apu_shift).max(1);
                 if sample_cycles != 0 {
-                    due = due.min(
-                        clock_rate
-                            .saturating_sub(self.apu_output.sample_cycles)
-                            .div_ceil(sample_cycles),
-                    );
+                    let rem = clock_rate.saturating_sub(self.apu_output.sample_cycles);
+                    let cap = due.min(left);
+                    if rem <= cap.saturating_mul(sample_cycles) {
+                        let due_s = if rem <= sample_cycles {
+                            1
+                        } else {
+                            let q =
+                                *cached_sample_q.get_or_insert_with(|| clock_rate / sample_cycles);
+                            let q_prod = q.saturating_mul(sample_cycles);
+                            if rem > q_prod {
+                                q + 1
+                            } else if rem > q_prod - sample_cycles {
+                                q
+                            } else {
+                                rem.div_ceil(sample_cycles)
+                            }
+                        };
+                        due = due.min(due_s).max(1);
+                    }
                 }
-                due = due.max(1);
             }
-            let run = due <= steps - done;
-            let to = if run { call_end_from(done + due) } else { steps };
+            let run = due <= left;
+            let to = if run {
+                let tick = done + due;
+                let rel = tick - pass_base;
+                let into = if rel <= pass_steps {
+                    rel
+                } else if rel <= pass_steps.saturating_mul(2) {
+                    pass_base += pass_steps;
+                    rel - pass_steps
+                } else {
+                    let extra = (rel - 1) / pass_steps;
+                    pass_base += extra * pass_steps;
+                    tick - pass_base
+                };
+                pass_base + ends.iter().copied().find(|&end| end >= into).unwrap_or(pass_steps)
+            } else {
+                steps
+            };
             let n = to - done;
             self.apu.apu_cycles = self.apu.apu_cycles.wrapping_add((apu_cycles * n) as u16);
             self.apu_output.sample_cycles =
