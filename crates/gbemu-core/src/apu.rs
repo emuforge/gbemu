@@ -335,9 +335,9 @@ pub(crate) struct ApuOutput {
     pub(crate) highpass_rate: f64,
     /// `highpass_diff`.
     pub(crate) highpass_diff: DoubleSample,
-    /// Was the sample callback: every sample that `render` made, in order,
-    /// until the front end takes them.
-    pub(crate) samples: Vec<Sample>,
+    /// Was the sample callback: every sample that `render` made, in order
+    /// as `[left, right]`, until the front end takes them.
+    pub(crate) samples: Vec<[i16; 2]>,
     /// `interference_volume`.
     pub(crate) interference_volume: f64,
     /// `interference_highpass`.
@@ -616,10 +616,9 @@ impl Gb {
         let delay_dac = !self.is_cgb() && self.apu_output.max_cycles_per_sample != 1;
 
         for i in 0..N_CHANNELS {
-            let mut multiplier: f64 = CH_STEP as f64;
             let dac_enabled = self.apu_is_dac_enabled(i);
 
-            if self.model <= Model::CgbE {
+            let mut multiplier: u32 = if self.model <= Model::CgbE {
                 // Not in SameBoy: a DAC that is fully charged and on, or fully
                 // discharged and off, stays so. The step that SameBoy adds or takes
                 // is at least 20000 / 2^32 (infinite at a sample rate of 0), far
@@ -627,27 +626,31 @@ impl Gb {
                 // be set back, with the multiplier CH_STEP or 0.
                 let level = self.apu_output.dac_discharge[i];
                 if sound_shortcuts() && dac_enabled && level == 1.0 {
+                    CH_STEP
                 } else if sound_shortcuts() && !dac_enabled && level == 0.0 {
-                    multiplier = 0.0;
+                    0
                 } else if !dac_enabled {
                     self.apu_output.dac_discharge[i] -=
                         (DAC_DECAY_SPEED as f64) / self.apu_output.sample_rate as f64;
                     if self.apu_output.dac_discharge[i] < 0.0 {
-                        multiplier = 0.0;
                         self.apu_output.dac_discharge[i] = 0.0;
+                        0
                     } else {
-                        multiplier *= smooth(self.apu_output.dac_discharge[i]);
+                        ((CH_STEP as f64) * smooth(self.apu_output.dac_discharge[i])) as u32
                     }
                 } else {
                     self.apu_output.dac_discharge[i] +=
                         (DAC_ATTACK_SPEED as f64) / self.apu_output.sample_rate as f64;
                     if self.apu_output.dac_discharge[i] > 1.0 {
                         self.apu_output.dac_discharge[i] = 1.0;
+                        CH_STEP
                     } else {
-                        multiplier *= smooth(self.apu_output.dac_discharge[i]);
+                        ((CH_STEP as f64) * smooth(self.apu_output.dac_discharge[i])) as u32
                     }
                 }
-            }
+            } else {
+                CH_STEP
+            };
 
             enabled_dacs |= (dac_enabled as u8) << i;
 
@@ -657,13 +660,13 @@ impl Gb {
                 let pos = self.apu_output.dac_delay_pos as usize;
                 let delayed = self.apu_output.dac_delay[pos].multiplier[i];
                 self.apu_output.dac_delay[pos].multiplier[i] = multiplier as u8;
-                multiplier = delayed as f64;
+                multiplier = delayed as u32;
             }
             let mut channel_output = Sample::default();
             band_limited_read(
                 &mut self.apu_output.band_limited[i],
                 &mut channel_output,
-                multiplier as u32,
+                multiplier,
             );
 
             output.left = output.left.wrapping_add(channel_output.left);
@@ -757,7 +760,7 @@ impl Gb {
             filtered_output.right =
                 (filtered_output.right as i32 + interference_bias).clamp(-0x8000, 0x7FFF) as i16;
         }
-        self.apu_output.samples.push(filtered_output);
+        self.apu_output.samples.push([filtered_output.left, filtered_output.right]);
         // Left out: audio recording.
     }
 
@@ -3098,12 +3101,21 @@ fn band_limited_update(band_limited: &mut BandLimited, input: &Sample, phase: u3
     band_limited.input = *input;
 
     let steps = &BAND_LIMITED_STEPS[phase];
-    let len = band_limited.buffer.len() as u32;
-    for (i, step) in steps.iter().enumerate() {
-        let offset = ((i as u32).wrapping_add(band_limited.pos as u32).wrapping_add(delay)
-            & (len - 1)) as usize;
-        band_limited.buffer[offset].left += delta.left * step;
-        band_limited.buffer[offset].right += delta.right * step;
+    let len = band_limited.buffer.len();
+    let start = ((band_limited.pos as u32).wrapping_add(delay) as usize) & (len - 1);
+    let dl = delta.left;
+    let dr = delta.right;
+    let first = (len - start).min(steps.len());
+    for (slot, &step) in band_limited.buffer[start..start + first].iter_mut().zip(&steps[..first]) {
+        slot.left += dl * step;
+        slot.right += dr * step;
+    }
+    if first < steps.len() {
+        let rest = steps.len() - first;
+        for (slot, &step) in band_limited.buffer[..rest].iter_mut().zip(&steps[first..]) {
+            slot.left += dl * step;
+            slot.right += dr * step;
+        }
     }
 }
 
@@ -3498,10 +3510,10 @@ mod tests {
             run(&mut gb, CPU_FREQUENCY / 10);
             let samples = &gb.apu_output.samples;
             assert!((4799..=4801).contains(&samples.len()), "{model:?}: {}", samples.len());
-            let lowest = samples.iter().map(|s| s.left).min().unwrap();
-            let highest = samples.iter().map(|s| s.left).max().unwrap();
+            let lowest = samples.iter().map(|s| s[0]).min().unwrap();
+            let highest = samples.iter().map(|s| s[0]).max().unwrap();
             assert!(highest - lowest > 100, "{model:?}: {lowest} to {highest}");
-            assert!(samples.iter().all(|s| s.left == s.right), "{model:?}");
+            assert!(samples.iter().all(|s| s[0] == s[1]), "{model:?}");
         }
     }
 
@@ -3662,7 +3674,7 @@ mod tests {
         assert!(gb.is_channel_muted(SQUARE_1));
         play_square(&mut gb);
         run(&mut gb, CPU_FREQUENCY / 10);
-        assert!(gb.apu_output.samples.iter().all(|s| *s == Sample::default()));
+        assert!(gb.apu_output.samples.iter().all(|s| *s == [0, 0]));
     }
 
     #[test]
@@ -3697,7 +3709,7 @@ mod tests {
             gb.apu_write(IO_NR30, 0x80);
             gb.apu_write(IO_NR42, 0xF0);
             run(&mut gb, CPU_FREQUENCY);
-            gb.apu_output.samples.last().unwrap().left
+            gb.apu_output.samples.last().unwrap()[0]
         };
         assert!(level(HighpassMode::Off) > 16000);
         // Not exactly zero: the silence heuristic of band_limited_read holds the
@@ -3902,6 +3914,40 @@ mod tests {
                 "{model:?}: {kinds:?}"
             );
             assert_same_sound(&fast, &exact, &format!("{model:?}"));
+        }
+    }
+
+    #[test]
+    fn band_limited_update_split_ring_matches_per_tap_modulo() {
+        let len = BAND_LIMITED_WIDTH * 2;
+        for pos in 0..len {
+            for delay in [0u32, 1, 31, 63, 64, 127] {
+                let phase =
+                    delay * BAND_LIMITED_PHASES as u32 + ((pos * 7) % BAND_LIMITED_PHASES) as u32;
+                let input =
+                    Sample { left: (pos as i16) * 17 - 900, right: 500 - (pos as i16) * 13 };
+
+                let mut fast = BandLimited { pos: pos as u8, ..BandLimited::default() };
+                let mut ref_bl = fast;
+
+                band_limited_update(&mut fast, &input, phase);
+
+                // Reference per-tap modulo implementation.
+                let ref_delay = phase / BAND_LIMITED_PHASES as u32;
+                let ref_phase = (phase & (BAND_LIMITED_PHASES as u32 - 1)) as usize;
+                let dl = input.left as i32 - ref_bl.input.left as i32;
+                let dr = input.right as i32 - ref_bl.input.right as i32;
+                ref_bl.input = input;
+                for (i, step) in BAND_LIMITED_STEPS[ref_phase].iter().enumerate() {
+                    let off = ((i as u32).wrapping_add(ref_bl.pos as u32).wrapping_add(ref_delay)
+                        & (len as u32 - 1)) as usize;
+                    ref_bl.buffer[off].left += dl * step;
+                    ref_bl.buffer[off].right += dr * step;
+                }
+
+                assert_eq!(fast.input, ref_bl.input);
+                assert_eq!(fast.buffer, ref_bl.buffer, "mismatch at pos={pos}, delay={delay}");
+            }
         }
     }
 }

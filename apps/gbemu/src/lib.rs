@@ -407,8 +407,11 @@ struct Game {
     gb: GameBoy,
     /// The game's file, which its id is made from.
     data: Vec<u8>,
-    /// The last frame's sound, left and right in turn.
+    /// Filtered copy of the last frame's sound when `audio_hum` is active.
+    #[cfg(feature = "audio_interference")]
     sound: Vec<i16>,
+    #[cfg(feature = "audio_interference")]
+    sound_filtered: bool,
     /// The cartridge's battery RAM as it was last written, when it has any.
     battery: Option<Vec<u8>>,
     /// `0` = Wall Clock, `1` = Emulated.
@@ -471,7 +474,10 @@ impl Game {
         Ok(Self {
             gb,
             data: game.to_vec(),
+            #[cfg(feature = "audio_interference")]
             sound: Vec::new(),
+            #[cfg(feature = "audio_interference")]
+            sound_filtered: false,
             battery,
             #[cfg(not(target_family = "wasm"))]
             rtc_mode,
@@ -544,16 +550,24 @@ impl Console for Game {
             }
         }
         self.gb.run_frame(held_buttons(input[0].buttons));
-        self.sound.clear();
-        self.sound.extend(self.gb.samples().flatten());
         #[cfg(feature = "audio_interference")]
         if self.audio_hum {
+            self.sound.clear();
+            self.sound.extend_from_slice(self.gb.samples_pcm());
             apply_audio_hum(&mut self.sound, &mut self.hum_phase);
+            self.sound_filtered = true;
+        } else {
+            self.sound_filtered = false;
         }
         #[cfg(feature = "rumble_plus")]
         if self.artificial_rumble > 0 && self.rumble_enabled && !self.gb.has_rumble() {
+            #[cfg(feature = "audio_interference")]
+            let samples: &[i16] =
+                if self.sound_filtered { &self.sound } else { self.gb.samples_pcm() };
+            #[cfg(not(feature = "audio_interference"))]
+            let samples: &[i16] = self.gb.samples_pcm();
             self.artificial_rumble_level = compute_artificial_rumble(
-                &self.sound,
+                samples,
                 &mut self.rumble_bass_lp,
                 self.artificial_rumble_level,
                 self.artificial_rumble,
@@ -576,6 +590,7 @@ impl Console for Game {
         #[cfg(feature = "audio_interference")]
         {
             self.hum_phase = 0;
+            self.sound_filtered = false;
         }
         #[cfg(feature = "rumble_plus")]
         {
@@ -606,7 +621,11 @@ impl Console for Game {
     }
 
     fn sound(&self) -> &[i16] {
-        &self.sound
+        #[cfg(feature = "audio_interference")]
+        if self.sound_filtered {
+            return &self.sound;
+        }
+        self.gb.samples_pcm()
     }
 
     fn sound_rate(&self) -> f64 {
@@ -722,6 +741,7 @@ impl Console for Game {
         #[cfg(feature = "audio_interference")]
         {
             self.hum_phase = 0;
+            self.sound_filtered = false;
         }
         #[cfg(feature = "rumble_plus")]
         {
@@ -874,6 +894,11 @@ mod tests {
         assert!(!game.audio_hum);
         #[cfg(feature = "rumble_plus")]
         assert_eq!(game.artificial_rumble, 0);
+
+        let input = [Input::default(); PLAYERS];
+        game.step(&input).unwrap();
+        assert_eq!(game.sound().as_ptr(), game.gb.samples_pcm().as_ptr());
+        assert_eq!(game.sound().len(), game.gb.samples_pcm().len());
     }
 
     #[test]

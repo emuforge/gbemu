@@ -377,7 +377,13 @@ impl GameBoy {
     /// The sound of the last frame: stereo samples as `[left, right]`, at
     /// [`GameBoy::sample_rate`].
     pub fn samples(&self) -> impl ExactSizeIterator<Item = [i16; 2]> + '_ {
-        self.gb.apu_output.samples.iter().map(|sample| [sample.left, sample.right])
+        self.gb.apu_output.samples.iter().copied()
+    }
+
+    /// The sound of the last frame as interleaved stereo PCM (`[left, right, ...]`),
+    /// at [`GameBoy::sample_rate`].
+    pub fn samples_pcm(&self) -> &[i16] {
+        self.gb.apu_output.samples.as_flattened()
     }
 
     /// Whether the cartridge has a rumble motor: an MBC5 with one, or a TPP1
