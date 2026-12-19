@@ -47,7 +47,7 @@ Artifacts published for each release (shown with `<prefix>` = `gbemu-<commit>` o
 Every release file carries a GitHub build provenance attestation:
 
 ```sh
-gh attestation verify <file> --repo emuforge/gbemu
+gh attestation verify <file> --repo emuforge/gbemu --signer-repo emuforge/forge
 ```
 
 `gbemu --version` prints the release version or commit hash that a binary was built from.
