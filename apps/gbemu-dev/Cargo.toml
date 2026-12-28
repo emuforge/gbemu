@@ -20,8 +20,8 @@ firmware = ["dep:forge-firmware"]
 
 [dependencies]
 # For reading a game from a file or a .zip. The same commit as the app's.
-forge-app = { git = "https://github.com/emuforge/forge", rev = "4f4866e2e187eb2cc2034e2e0168a51b2cdcac38" }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
 gbemu-core = { path = "../../crates/gbemu-core" }
 serde_json = "1"
 # Only with the `firmware` feature.
-forge-firmware = { git = "https://github.com/emuforge/forge", rev = "4f4866e2e187eb2cc2034e2e0168a51b2cdcac38", optional = true }
+forge-firmware = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57", optional = true }
