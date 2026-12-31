@@ -6,7 +6,7 @@ You need the Rust toolchain that `rust-toolchain.toml` names.
 cargo build --release
 cargo test --workspace
 tools/check.sh          # everything CI runs; before every push
-tools/check.sh clippy   # only one of its parts: format, clippy, tests, licenses or markdown
+tools/check.sh clippy   # only one of its parts: format, clippy, tests, bins, licenses or markdown
 ```
 
 `tools/check.sh` also needs two tools:
@@ -170,7 +170,7 @@ Its commands are forge's: `sweep`, `summary`, `vouch`, `pack`, `identify`, `note
 ## The libretro, `forge-c`, and WebAssembly cores
 
 `apps/gbemu-libretro` dual-exports both the libretro API (`retro_*`) via `forge-libretro` and the
-emuforge C API (`emuforge_*` v0.2) via `forge-c`, with embedded icon, controller layout/SVG assets,
+emuforge C API (`emuforge_*`) via `forge-c`, with embedded icon, controller layout/SVG assets,
 and ROM header identification:
 
 ```sh

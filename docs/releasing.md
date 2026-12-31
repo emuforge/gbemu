@@ -113,8 +113,8 @@ LIBC=musl ../forge/release/check-linux.sh gbemu target/release-linux-musl/dist "
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `ci.yml` | pull requests, pushes to `main`, version tags (`[0-9].*`, `v[0-9].*`) | runs `emuforge/forge`'s `emulator.yml` (`format`, `clippy`, `tests`, `licenses`, `markdown`) and `emulator-release.yml` (Linux x86-64/arm64 glibc + musl, universal macOS, iOS arm64, Windows x86-64, Android arm64, WebAssembly wasm32, and GitHub release publishing) |
-| `report.yml` | completion of each `ci.yml` run | runs `emuforge/forge`'s `build-report.yml`: uploads `ci-report.json` to the release, posts a Discord build notification, and dispatches a hub/site rebuild |
+| `ci.yml` | pull requests, pushes to `main`, version tags (`[0-9].*`, `v[0-9].*`) | runs `emuforge/forge`'s `emulator.yml` (`format`, `clippy`, `tests`, `bins`, `licenses`, `markdown`) and `emulator-release.yml` (Linux x86-64/arm64 glibc + musl, universal macOS, iOS arm64, Windows x86-64, Android arm64, WebAssembly wasm32, and GitHub release publishing) |
+| `report.yml` | completion of each `ci.yml` run | runs `emuforge/forge`'s `build-report.yml`: uploads `ci-report.json` to the release, posts a Discord build notification, and dispatches refreshes of `hub`, `wasmemu`, and `emuforge.org` |
 
 CI has no game files and no original boot ROMs: tests requiring external test suites (`CHIP_TESTS`)
 report "Not run" and pass there. The `firmware` feature of `gbemu-dev` is never enabled in CI or in

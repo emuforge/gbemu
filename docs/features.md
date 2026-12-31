@@ -10,7 +10,7 @@ reason.
 
 | Feature | State |
 |---|---|
-| Standalone app, `--control`, `--core`, `forge-c` C API (v0.2), libretro core, and WebAssembly core | done: standalone (`apps/gbemu`), dual-export libretro + `forge-c` (`apps/gbemu-libretro`), and zero-import Wasm (`apps/gbemu-wasm`) are published on CI releases ([Releasing](releasing.md)) |
+| Standalone app, `--control`, `--core`, `forge-c` C API, libretro core, and WebAssembly core | done: standalone (`apps/gbemu`), dual-export libretro + `forge-c` (`apps/gbemu-libretro`), and zero-import Wasm (`apps/gbemu-wasm`) are published on CI releases ([Releasing](releasing.md)) |
 | Open games from file picker or command line | done: `.gb`, `.gbc`, `.sgb`, or `.zip` archives |
 | Shared `forge-app` menu overlay: pause, savestates, controls, settings, reset, quit | done (Reset powers the console off and on) |
 | Window, fullscreen, 160x144 handheld aspect ratio, integer scaling, VSync, FPS display, screenshots | done |

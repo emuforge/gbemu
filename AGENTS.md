@@ -91,7 +91,9 @@ work together. They all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
 
 - What knows no console and the next emulator needs is made in forge or the
   harness, in the same piece of work, and not here.
-- `tools/check.sh` MUST pass before every push. Say which checks ran, and which
-  did not.
+- Commit each milestone as it is built once its tests pass. Never squash or
+  bundle unrelated changes into a single commit.
+- `tools/check.sh` (format, clippy, tests, bins, licenses, markdown) MUST pass
+  before every push. Say which checks ran, and which did not.
 - Documentation and comments describe what is there, without diaries.
 - No AI attribution lines in commits. No comparison with another project.

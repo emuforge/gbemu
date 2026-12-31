@@ -24,8 +24,8 @@ says what comes next. What individual games do belongs in the
 | App | Crate | State |
 |---|---|---|
 | Standalone app | `apps/gbemu` | Implemented on `forge-app`: Linux (x86-64/arm64, glibc/musl), macOS (universal), iOS (arm64), Windows (x86-64), Android (arm64); overlay menu (160x144 handheld default), 10 savestate slots, rewind, fast forward, hardware rumble, `--control`, `--core`, and default-built extras ([Using gbemu](using.md)) |
-| Libretro and `forge-c` core | `apps/gbemu-libretro` | Implemented: single `cdylib` dual-exporting libretro (`retro_*`) and emuforge C API (`emuforge_*` v0.2) with embedded icon, controller layout/SVG assets, and ROM header identification |
-| WebAssembly core | `apps/gbemu-wasm` | Implemented on `forge-wasm`: zero-import `wasm32` module with JS/TS bindings and native `.zip` / `.gb` / `.gbc` / `.sgb` loading |
+| Libretro and `forge-c` core | `apps/gbemu-libretro` | Implemented: single `cdylib` dual-exporting libretro (`retro_*`) and emuforge C API (`emuforge_*`) with embedded icon, controller layout/SVG assets, and ROM header identification |
+| WebAssembly core | `apps/gbemu-wasm` | Implemented on `forge-wasm`: zero-import `wasm32` module with JS/TS bindings, `wasmemu` channel publishing, and native `.zip` / `.gb` / `.gbc` / `.sgb` loading |
 | Developer CLI | `apps/gbemu-dev` | Implemented: headless `run`, `shot`, `verify`, `core`, `reload`, and `handoff` commands (plus developer-only `--features firmware` boundary comparison, never shipped in CI or releases) |
 | Compatibility lab | `apps/gbemu-lab` | Implemented on `forge-sweep`: unattended sweeps, playtesting sessions (`play`), determinism/savestate checks (`steady`), and result packing |
 
